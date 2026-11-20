@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小鲸 · 桌面宠物</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="stage">
+
+  <!-- Speech bubble -->
+  <div class="bubble" id="bubble" role="status" aria-live="polite">
+    <div class="bubble-inner">
+      <div class="avatar-wrap">
+        <img class="avatar" src="assets/avatar.png" alt="">
+        <span class="avatar-dot"></span>
+      </div>
+      <div class="bubble-content">
+        <div class="bubble-meta">
+          <span class="bubble-name">小鲸</span>
+          <span class="bubble-tag">带薪摸鱼员</span>
+        </div>
+        <div class="bubble-text" id="bubbleText"></div>
+      </div>
+    </div>
+    <span class="bubble-tail"></span>
+  </div>
+
+  <!-- Particle layer -->
+  <div class="fx" id="fx"></div>
+
+  <!-- Desktop pet: the supplied artwork, cut out from its background and used as-is -->
+  <div class="pet-wrap state-idle" id="petWrap">
+    <div class="pet-shadow" aria-hidden="true"></div>
+    <div class="speed-lines" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="pet-motion" id="petMotion">
+      <img class="pet-image" id="petImage" src="assets/claude-chan-cutout.png" alt="蓝发鲸鱼少女小鲸">
+    </div>
+    <div class="bowl-scene" id="bowlScene" aria-hidden="true">
+      <svg viewBox="0 0 120 100" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="bowlGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#ffffff"/>
+            <stop offset="0.65" stop-color="#f4f8fd"/>
+            <stop offset="1" stop-color="#dbe8f5"/>
+          </linearGradient>
+          <linearGradient id="riceGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fffefa"/>
+            <stop offset="1" stop-color="#eee8dc"/>
+          </linearGradient>
+        </defs>
+        <g class="steam">
+          <path d="M43 31 C37 24 48 19 42 11" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+          <path d="M60 27 C54 20 65 15 59 7" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <path d="M77 31 C71 24 82 19 76 11" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.5"/>
+        </g>
+        <g class="rice-mound">
+          <ellipse cx="60" cy="51" rx="31" ry="12" fill="url(#riceGrad)" stroke="#ddd5c7" stroke-width="1.2"/>
+          <ellipse cx="49" cy="46" rx="11" ry="8" fill="#fffef9" stroke="#e3dbcd" stroke-width="0.8"/>
+          <ellipse cx="63" cy="43" rx="13" ry="9" fill="#fffefb" stroke="#e3dbcd" stroke-width="0.8"/>
+          <ellipse cx="75" cy="47" rx="10" ry="7" fill="#fdfaf2" stroke="#e3dbcd" stroke-width="0.8"/>
+          <rect x="53" y="44" width="5" height="2" rx="1" fill="#eee7d9" transform="rotate(18 55 45)"/>
+          <rect x="68" y="42" width="5" height="2" rx="1" fill="#eee7d9" transform="rotate(-12 70 43)"/>
+        </g>
+        <path d="M25 53 C29 78 43 90 60 90 C77 90 91 78 95 53 C82 60 38 60 25 53 Z"
+              fill="url(#bowlGrad)" stroke="#8fa4bd" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M25 53 C38 60 82 60 95 53 C94 58 94 62 92 67 C79 73 41 73 28 67 C26 62 26 58 25 53 Z"
+              fill="#eef6ff"/>
+        <path d="M35 67 C41 74 50 79 60 79 C70 79 79 74 85 67" fill="none" stroke="#93c4e6" stroke-width="2.2" stroke-linecap="round" opacity="0.8"/>
+        <path d="M45 74 C49 81 54 85 60 85 C66 85 71 81 75 74" fill="none" stroke="#badcf2" stroke-width="1.8" stroke-linecap="round" opacity="0.8"/>
+        <g class="chopsticks">
+          <path d="M77 27 L99 77" stroke="#a97848" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M82 24 L105 73" stroke="#c1935d" stroke-width="3.2" stroke-linecap="round"/>
+        </g>
+      </svg>
+    </div>
+  </div>
+
+  <!-- Invisible interaction area over the pet only -->
+  <div class="hit-area" id="hitArea" title="点我说话 · 双击喂饭 · 左右拖动"></div>
+
+  <!-- first-run hint -->
+  <div class="hint" id="hint">单击聊天 · 双击喂饭 · 左右拖动</div>
+</div>
+<script src="pet.js"></script>
+</body>
+</html>

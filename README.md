@@ -1,0 +1,209 @@
+# 小鲸 · 桌面宠物
+
+一只住在 macOS 桌面底部的蓝发鲸鱼少女。她会自己散步、偶尔小跑，双击会吃一碗白米饭，单击会冒出随机的碎碎念。
+
+![小鲸桌面宠物展示](docs/showcase.png)
+
+## 直接用原图，不做二次绘制
+
+角色的可见形象直接取自你提供的原图：
+
+- 原图：`assets/claude-chan.jpg`
+- 抠图：`assets/claude-chan-cutout.png`（用 macOS Vision 的前景实例蒙版提取，保留原图的蕾丝女仆头饰、蓝色蝴蝶结、鲸鱼鳍耳、女仆围裙和发丝）
+- 程序中显示的始终是这张原图，不做重绘、换色或改比例，仅做透明抠底和轻量位移动画。
+
+![对话预览](docs/previews/preview-talk.png)
+
+## 3cm × 3cm 尺寸限制
+
+角色本体严格限制在 **3cm × 3cm** 内：
+
+- 当前抠图比例 `338 : 313`，最宽边固定为 `3cm`；
+- 显示尺寸约 `3cm × 2.78cm`，高度小于 3cm；
+- 可点击区域为 `2.9cm × 2.66cm`，同样不超过 3cm × 3cm；
+- 对话气泡是临时 UI，不占宠物图标的面积；
+- 透明窗口除角色本体外全部点击穿透，不会挡住桌面上的其他操作。
+
+尺寸只需要改一处：
+
+```css
+/* web/style.css */
+:root {
+  --pet-size: 3cm;
+  --pet-width: 3cm;
+  --pet-height: 2.78cm;
+}
+```
+
+## 已经做好的交互
+
+| 操作 | 行为 |
+| --- | --- |
+| 单击角色 | 随机说一句台词（30+ 条，不连续重复） |
+| 双击角色 | 喂一碗白米饭：饭碗弹出、连续四口、饭粒飞溅、最后碗空并开心跳两下 |
+| 按住并左右拖动 | 沿屏幕底边移动位置，位置会记住 |
+| 右键角色 | 快捷菜单：说话、喂饭、开始/停止散步、隐藏、退出 |
+| 菜单栏的鲸鱼图标 | 说话、喂饭、自动散步、回到屏幕中央、隐藏、音效、生活提醒、开机自启、关于、退出 |
+| 自动行为 | 待机、散步、奔跑；撞到屏幕边缘自动掉头 |
+
+### 开机自启
+
+开机自启是**本机系统状态**，不会随 Git 仓库分发。从仓库构建并启动 App 后，需要手动开启一次：
+
+- 菜单栏鲸鱼图标 → **开机自启**；
+- 注册成功后，菜单项会显示勾选；
+- 如果系统要求批准，请到 `系统设置 → 通用 → 登录项与扩展` 中允许 ClaudePet；
+- 如果之后移动了 `ClaudePet.app`，打开 App 后把“开机自启”关掉再打开一次，刷新登录项路径。
+
+也可以用命令行查看或切换：
+
+```bash
+./ClaudePet.app/Contents/MacOS/ClaudePet --login-status
+./ClaudePet.app/Contents/MacOS/ClaudePet --login-item-enable
+./ClaudePet.app/Contents/MacOS/ClaudePet --login-item-disable
+```
+
+`login-item:status=enabled` 表示已生效。以上命令需要在 `./build.sh` 构建出 App 之后执行。
+
+## 打工人作息提醒
+
+小鲸会按 `Asia/Shanghai` 时区，在你设定的作息节点主动冒出来说话。所有提醒每天只触发一次，重启 App 不会重复刷屏；如果当时窗口被隐藏，恢复显示时若还在提醒有效期内，会补上这一句。
+
+| 时间 | 提醒内容 |
+| --- | --- |
+| 08:30 | 早安打工人：离下班又近了一天 |
+| 09:45 | 上班前准备：咖啡续上，摸鱼额度即将刷新 |
+| 10:00 | 上班加油：工位封印启动 |
+| 11:45 | 饭点预警：再撑 15 分钟 |
+| 12:00 | 下班干饭：工作暂停，米饭启动 |
+| 13:45 | 午休余额不足，准备返场 |
+| 14:00 | 下午班开始，继续营业 |
+| 15:30 | 省电模式：摸鱼 5 分钟算设备散热 |
+| 18:45 | 下班倒计时：请停止接新需求 |
+| 19:00 | 下班：把怨气留在工位，把胃口带回家 |
+| 22:30 | 收工睡觉：梦里没有 KPI |
+
+![19:00 下班提醒](docs/previews/preview-life.png)
+
+- 菜单栏 → **生活提醒** 可以随时关闭/开启；
+- 单击小鲸时也会随机说打工人语录，并按当前时间自动计算距上班/下班/饭点还有多久；
+- 部分语录：“上班的意义，就是等下班吃白米饭。” “这个 bug 不归我管，它自己跑到我碗里的。” “不要跟我谈理想，我的理想是 19 点下班。”
+
+其它细节：
+
+- 透明、无边框、始终置顶、不抢当前应用焦点；
+- 无 Dock 图标，只在菜单栏常驻；
+- 散步时使用整张原图的轻微摇摆 + 窗口位移，奔跑时速度更快并带速度线和扬尘；
+- 音效为本地合成的轻量提示音，可在菜单栏一键静音；
+- 生活提醒在本地计算时间，不联网，也不需要通知权限；
+- 不申请屏幕录制权限、不读取剪贴板；
+- 角色位置、自动散步开关、音效开关、生活提醒开关会保存在 `UserDefaults`；开机自启由系统登录项管理。
+
+## 从 Git 仓库获取并运行
+
+仓库**不提交** `ClaudePet.app` 和 `ClaudePet.zip`。这两个文件是由源码构建的产物，已经写入 `.gitignore`，因此从 Git 下载项目后不能直接双击运行，需要先在本机构建一次。
+
+### 1. 获取代码
+
+```bash
+git clone <仓库地址> desktopPet
+cd desktopPet
+```
+
+如果是通过网页下载 ZIP，解压后进入 `desktopPet` 目录即可。
+
+### 2. 安装构建环境
+
+- macOS 13 或更高版本；
+- Xcode Command Line Tools：
+
+```bash
+xcode-select --install
+```
+
+已安装会提示 `command line tools are already installed`，跳过即可。
+
+不需要 Node.js，不需要安装任何第三方库。运行 App 本身不需要 macOS 14；只有重新生成原图抠图时，才需要 macOS 14+ 的 Vision 前景蒙版。
+
+### 3. 构建
+
+```bash
+chmod +x build.sh
+./build.sh
+```
+
+构建会编译 Swift 原生外壳，并把 `web/`、`assets/`、`sounds/` 组装进 `ClaudePet.app`。脚本按当前机器架构构建（Apple Silicon 为 arm64，Intel 为 x86_64），全程无需联网。中间文件生成在被忽略的 `build/` 目录。
+
+### 4. 启动
+
+```bash
+open ClaudePet.app
+```
+
+也可以在 Finder 中双击 `ClaudePet.app`。首次启动后，小鲸会出现在当前鼠标所在屏幕的底边，并弹出一句欢迎台词。
+
+如果 macOS 阻止打开（通常只发生在通过浏览器下载 ZIP 而不是 `git clone` 的情况），可以右键 App → 打开，或执行：
+
+```bash
+xattr -dr com.apple.quarantine ClaudePet.app
+```
+
+退出方式：菜单栏鲸鱼图标 → 退出，或右键小鲸 → 退出。
+
+### 5. 更新代码后重新构建
+
+```bash
+# 先从菜单栏退出正在运行的“小鲸桌面宠物”
+git pull
+./build.sh
+open ClaudePet.app
+```
+
+如果更新后开机自启失效，在菜单栏把“开机自启”关闭再开启一次即可。
+
+### 构建产物
+
+```text
+ClaudePet.app                 # 构建后生成，可运行；已被 .gitignore 忽略
+├── Contents/MacOS/ClaudePet  # Swift + AppKit + WKWebView 外壳
+└── Contents/Resources/
+    ├── web/                  # 透明 UI、动画、对话逻辑
+    ├── sounds/               # 本地 wav 音效
+    └── AppIcon.icns
+```
+
+## 项目结构
+
+```text
+.gitignore                    # 忽略构建产物、App Bundle 与本机缓存
+Sources/main.swift            # 原生窗口、菜单栏、拖拽、移动、点击穿透、音效、JS 桥
+web/index.html                # 对话气泡、原图角色、饭碗、交互层
+web/style.css                 # 3cm 尺寸、动画、气泡、粒子
+web/pet.js                    # 随机对话、走/跑状态机、喂饭流程、拖拽、粒子
+assets/claude-chan.jpg        # 你提供的原图
+assets/claude-chan-cutout.png # 原图抠底结果（透明 PNG）
+assets/avatar.png             # 原图脸部头像（透明 PNG）
+assets/AppIcon.icns           # 用原图生成的应用图标
+tools/makecutout.swift        # Vision 抠图脚本
+tools/makeicon.swift          # 应用图标生成脚本
+build.sh                      # 编译 & 组装 App
+docs/                         # README 预览图
+```
+
+## 实现要点
+
+- **原生外壳**：`NSPanel` 无边框、非激活、透明、始终置顶；`WKWebView` 绘制角色和 UI。
+- **点击穿透**：Swift 以 45ms 的定时器检查光标是否落在角色的 `hitRect` 内，只在角色本体内接收鼠标事件；透明区域直接穿透。
+- **移动**：JS 只负责状态和动画，Swift 以 60fps 积分窗口位置，碰到屏幕边缘自动反向；因此角色可以在桌面底部左右散步/奔跑。
+- **抠图**：使用 `VNGenerateForegroundInstanceMaskRequest` 提取前景蒙版，再对蒙版做轻微高斯柔化和腐蚀，避免原图浅蓝色背景留下边缘色晕。
+- **喂饭**：饭碗是独立 SVG 前景道具；米饭堆按四口逐级缩小，同时生成饭粒、爱心、星星粒子并播放咀嚼音。
+- **处理原图底部裁切**：原图在膝盖处结束。角色底边会压进屏幕底边/Dock 边缘约 8px，遮住截断线，看起来像从 Dock 后面探出身子；饭碗会相应上移，保持完整可见。
+
+## 清理
+
+```bash
+defaults delete local.claudepet.xiaojing
+rm -rf ClaudePet.app build
+```
+
+角色原图来自你提供的图片；程序代码可直接修改、二次分发。
