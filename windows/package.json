@@ -1,0 +1,21 @@
+{
+  "name": "xiaojing-desktop",
+  "version": "1.1.0",
+  "description": "小鲸桌面宠物 Windows 版",
+  "main": "main.js",
+  "author": "Xiaojing Desktop",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "prepare:web": "node scripts/prepare-web.js",
+    "start": "npm run prepare:web && electron .",
+    "pack:win": "npm run prepare:web && electron-packager . ClaudePet --platform=win32 --arch=x64 --out=dist --overwrite --prune=true --icon=assets/icon.ico --app-version=1.1.0 --win32metadata.ProductName=ClaudePet --ignore=\"^/(dist|node_modules|\\.npm-cache|scripts|package-lock\\.json)$\"",
+    "dist:win": "npm run pack:win && node scripts/build-installer.js"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.0",
+    "7zip-bin": "^5.2.0",
+    "electron": "^45.4.1",
+    "7zip-bin": "^5.2.0"
+  }
+}

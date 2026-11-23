@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小鲸 · DeepSeek AI 对话</title>
+<link rel="stylesheet" href="chat.css">
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <img class="avatar header-avatar" src="avatar.png" alt="">
+    <div class="identity">
+      <div class="name">小鲸</div>
+      <div class="subtitle">DeepSeek V4.1 Flash · 打工人陪聊</div>
+    </div>
+    <div id="remainingBadge" class="remaining">剩余 0 次</div>
+  </header>
+
+  <div id="banner" class="banner hidden">
+    <div class="banner-icon" id="bannerIcon">i</div>
+    <div class="banner-copy">
+      <div id="bannerTitle" class="banner-title"></div>
+      <div id="bannerDetail" class="banner-detail"></div>
+    </div>
+    <button id="bannerAction" class="primary small" type="button"></button>
+  </div>
+
+  <main id="transcript" class="transcript" aria-live="polite"></main>
+
+  <div id="typing" class="typing hidden">
+    <span class="spinner"></span>
+    <span>小鲸正在海里思考……</span>
+  </div>
+
+  <footer class="footer">
+    <div class="composer">
+      <input id="question" type="text" maxlength="2000" placeholder="问问小鲸……" autocomplete="off">
+      <button id="send" class="send" type="button" title="发送（Enter）" aria-label="发送">
+        <span id="sendIcon">➤</span>
+      </button>
+    </div>
+    <div class="meta">
+      <span>每问一次消耗 1 次额度</span>
+      <span>喂白米饭可随机 +0～2 次</span>
+    </div>
+  </footer>
+</div>
+
+<div id="configModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-title">配置 DeepSeek API</div>
+    <div class="modal-sub">模型 deepseek-flash · 官方接口 api.deepseek.com</div>
+    <label class="field-label" for="apiKey">API Key</label>
+    <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
+    <div class="modal-path">
+      也可以直接编辑本机配置：<br>
+      <code id="configPath"></code>
+    </div>
+    <div id="configError" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button id="openConfig" class="secondary" type="button">打开配置文件</button>
+      <div class="modal-spacer"></div>
+      <button id="cancelConfig" class="secondary" type="button">取消</button>
+      <button id="saveConfig" class="primary" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<script src="chat.js"></script>
+</body>
+</html>

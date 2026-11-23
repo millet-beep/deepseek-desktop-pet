@@ -19,6 +19,10 @@
 
   const post = (message) => {
     try {
+      if (window.electronAPI && typeof window.electronAPI.petMessage === "function") {
+        window.electronAPI.petMessage(message);
+        return;
+      }
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pet) {
         window.webkit.messageHandlers.pet.postMessage(message);
       }

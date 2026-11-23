@@ -34,6 +34,24 @@ xcuserdata/
 /ClaudePet.zip
 *.dmg
 
+# ---------------------------------------------------------------------------
+# Windows / Electron 构建产物
+# ---------------------------------------------------------------------------
+/windows/node_modules/
+/windows/dist/
+/windows/runtime/
+/windows/renderer/avatar.png
+/windows/renderer/appicon.png
+/windows/.npm-cache/
+
+# Electron / NSIS 本地缓存与测试产物
+/.electron-cache/
+/.electron-user-data/
+/.electron-data/
+/.npm-cache/
+/electron-previews/
+*.pid
+
 # 本地 API Key 配置（真实文件应放在 Application Support，不要提交）
 /config.json
 /config.local.json
@@ -53,4 +71,6 @@ xcuserdata/
 
 # 说明：以下内容需要纳入版本管理，已刻意不忽略：
 #   Sources/、web/、assets/ 中的原始图片与抠图成品、
-#   sounds/ 音效、docs/ 预览图、Info.plist、build.sh、tools/
+#   sounds/ 音效、docs/ 预览图、Info.plist、build.sh、tools/、
+#   windows/ 下的 Electron 源码、package-lock.json、installer.nsi、
+#   windows/assets/ 图标、windows/renderer/chat.*
