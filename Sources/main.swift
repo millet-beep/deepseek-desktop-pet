@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var statusItem: NSStatusItem!
     private var launchAtLoginItem: NSMenuItem?
     private var contextMenu: NSMenu?
+    private var chatWindowController: ChatWindowController?
 
     private var moveTimer: Timer?
     private var cursorTimer: Timer?
@@ -47,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private var soundOn: Bool
     private var lifeReminders: Bool
+    private var chatQuota: Int
     private var autoWander: Bool {
         didSet {
             UserDefaults.standard.set(autoWander, forKey: "autoWander")
@@ -71,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     override init() {
         soundOn = UserDefaults.standard.object(forKey: "soundOn") as? Bool ?? true
         lifeReminders = UserDefaults.standard.object(forKey: "lifeReminders") as? Bool ?? true
+        chatQuota = max(0, UserDefaults.standard.integer(forKey: "chatQuota"))
         autoWander = UserDefaults.standard.object(forKey: "autoWander") as? Bool ?? true
         super.init()
     }
@@ -202,6 +205,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.autoenablesItems = false
         menu.addItem(makeMenuItem("让小鲸说句话", action: #selector(speakAction)))
         menu.addItem(makeMenuItem("喂一碗白米饭", action: #selector(feedAction)))
+        let chat = makeMenuItem(chatMenuTitle, action: #selector(openChatAction))
+        chat.tag = 106
+        menu.addItem(chat)
+        menu.addItem(makeMenuItem("配置 DeepSeek API…", action: #selector(configureDeepSeekAction)))
         menu.addItem(NSMenuItem.separator())
         let wander = makeMenuItem("自动散步", action: #selector(toggleWanderAction))
         wander.tag = 101
@@ -263,6 +270,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         if let item = menu.item(withTag: 105) {
             item.state = lifeReminders ? .on : .off
+        }
+        if let item = menu.item(withTag: 106) {
+            item.title = chatMenuTitle
         }
         updateLaunchAtLoginMenu()
     }
@@ -345,6 +355,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
+    // MARK: DeepSeek chat & quota
+
+    private var chatMenuTitle: String {
+        "AI 对话（剩余 \(chatQuota) 次）"
+    }
+
+    private func hasDeepSeekKey() -> Bool {
+        DeepSeekConfigStore.hasAPIKey()
+    }
+
+    @objc private func openChatAction() {
+        if chatWindowController == nil {
+            let controller = ChatWindowController(
+                remaining: chatQuota,
+                hasAPIKey: hasDeepSeekKey(),
+                onConsumeQuota: { [weak self] in self?.consumeChatQuota() ?? false },
+                onRequestFeed: { [weak self] in self?.feedAction() },
+                onConfigureKey: { [weak self] in self?.configureDeepSeekAction() }
+            )
+            chatWindowController = controller
+        }
+        chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+        chatWindowController?.present()
+    }
+
+    private func addChatQuota(_ amount: Int) {
+        guard amount > 0 else { return }
+        chatQuota = min(999, chatQuota + min(2, amount))
+        UserDefaults.standard.set(chatQuota, forKey: "chatQuota")
+        updateMenuStates()
+        chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+    }
+
+    private func consumeChatQuota() -> Bool {
+        guard chatQuota > 0 else { return false }
+        chatQuota -= 1
+        UserDefaults.standard.set(chatQuota, forKey: "chatQuota")
+        updateMenuStates()
+        chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+        return true
+    }
+
+    @objc private func configureDeepSeekAction() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "配置 DeepSeek API"
+        alert.informativeText = """
+        模型：deepseek-flash（DeepSeek-V4.1-Flash）
+        接口：https://api.deepseek.com/chat/completions
+
+        API Key 只保存在本机，不会写入 Git：
+        \(DeepSeekConfigStore.displayPath)
+        """
+        alert.alertStyle = .informational
+
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 430, height: 26))
+        field.placeholderString = "sk-..."
+        field.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "打开配置文件")
+        alert.addButton(withTitle: "取消")
+        alert.window.makeFirstResponder(field)
+
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                try DeepSeekConfigStore.saveAPIKey(key)
+                chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+                if chatWindowController == nil && !key.isEmpty {
+                    openChatAction()
+                }
+            } catch {
+                let errorAlert = NSAlert()
+                errorAlert.messageText = "保存 API Key 失败"
+                errorAlert.informativeText = error.localizedDescription
+                errorAlert.alertStyle = .warning
+                errorAlert.runModal()
+            }
+        } else if response == .alertSecondButtonReturn {
+            do {
+                let url = try DeepSeekConfigStore.ensureTemplate()
+                NSWorkspace.shared.open(url)
+            } catch {
+                let errorAlert = NSAlert()
+                errorAlert.messageText = "无法打开配置文件"
+                errorAlert.informativeText = error.localizedDescription
+                errorAlert.alertStyle = .warning
+                errorAlert.runModal()
+            }
+        }
+    }
+
     @objc private func toggleSoundAction() {
         soundOn.toggle()
         UserDefaults.standard.set(soundOn, forKey: "soundOn")
@@ -405,8 +509,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         · 单击她：听一句随机台词
         · 双击她：喂一碗白米饭
-        · 按住左右拖动：沿着桌面底部搬家
-        · 右键她：打开快捷菜单
+        · 右键她：打开快捷菜单，也可以找她聊 DeepSeek
+        · 每喂一碗白米饭，按心情随机增加 0～2 次 AI 对话次数
+        · 按「AI 对话」右边的剩余次数，消耗次数提问
 
         生活提醒默认按 10:00 上班、12:00 下班、14:00 上班、19:00 下班
         的作息推送，可在菜单栏「生活提醒」中关闭。
@@ -434,6 +539,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.autoenablesItems = false
         menu.addItem(makeMenuItem("说句话", action: #selector(speakAction)))
         menu.addItem(makeMenuItem("喂白米饭", action: #selector(feedAction)))
+        let chat = makeMenuItem(chatMenuTitle, action: #selector(openChatAction))
+        chat.tag = 106
+        menu.addItem(chat)
+        menu.addItem(makeMenuItem("配置 DeepSeek API…", action: #selector(configureDeepSeekAction)))
         menu.addItem(NSMenuItem.separator())
         let wander = makeMenuItem(autoWander ? "停止散步" : "开始散步",
                                   action: #selector(toggleWanderAction))
@@ -629,6 +738,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "sound":
             if let name = body["name"] as? String { playSound(name) }
 
+        case "addChatQuota":
+            let amount = Int(number(body["amount"]) ?? 0)
+            addChatQuota(amount)
+
         case "contextMenu":
             showContextMenu()
 
@@ -721,6 +834,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self = self else { return }
             self.webView.evaluateJavaScript("document.getElementById('petWrap').className") { result, _ in
                 NSLog("ClaudePet smoke eat class: \(String(describing: result))")
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.2) { [weak self] in
+            self?.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'addChatQuota', amount:2})")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.6) { [weak self] in
+            guard let self = self else { return }
+            self.webView.evaluateJavaScript("document.getElementById('bubbleText').textContent || ''") { result, _ in
+                NSLog("ClaudePet smoke quota=\(self.chatQuota) bubble=\(String(describing: result))")
                 NSApp.terminate(nil)
             }
         }

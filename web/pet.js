@@ -770,6 +770,34 @@
   }
 
   // ---------------------------------------------------------------------
+  // Feeding + AI chat quota
+  // ---------------------------------------------------------------------
+
+  function rollFeedQuota() {
+    const roll = Math.random();
+    let gained;
+    if (roll < 0.3) {
+      gained = 0;
+    } else if (roll < 0.72) {
+      gained = 1;
+    } else {
+      gained = 2;
+    }
+
+    const mood = gained === 2
+      ? pick(["今天心情超好", "吃饱喝足，心情大好", "今天的小鲸特别好说话"])
+      : gained === 1
+        ? pick(["今天心情不错", "这碗饭很合胃口", "心情刚刚好"])
+        : pick(["今天有点困，不太想说话", "心情一般般", "本鲸现在只想安静地消化"]);
+
+    post({ type: "addChatQuota", amount: gained });
+    if (gained > 0) {
+      spawnFx("heart", gained + 1, headOrigin());
+    }
+    return { gained, text: `${mood}，+${gained} 次 AI 对话额度！` };
+  }
+
+  // ---------------------------------------------------------------------
   // Feeding
   // ---------------------------------------------------------------------
 
@@ -828,7 +856,8 @@
       petWrap.classList.add("bowl-empty", "is-happy");
       petWrap.classList.remove("bite-1", "bite-2", "bite-3", "bite-4");
       playSound("happy");
-      say(pickLine("eatEnd"), { duration: 3400 });
+      const reward = rollFeedQuota();
+      say(`${pickLine("eatEnd")} ${reward.text}`, { duration: 5200 });
       spawnFx("heart", 6, headOrigin());
       spawnFx("spark", 5, headOrigin());
     }, 3700);

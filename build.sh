@@ -20,7 +20,8 @@ xcrun swiftc \
   -module-cache-path "$ROOT/build/module-cache" \
   -framework Cocoa \
   -framework WebKit \
-  "$ROOT/Sources/main.swift" \
+  -framework SwiftUI \
+  "$ROOT/Sources/"*.swift \
   -o "$BIN"
 
 echo "==> 组装 App Bundle"

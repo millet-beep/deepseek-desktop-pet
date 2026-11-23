@@ -42,8 +42,8 @@
 | 单击角色 | 随机说一句台词（30+ 条，不连续重复） |
 | 双击角色 | 喂一碗白米饭：饭碗弹出、连续四口、饭粒飞溅、最后碗空并开心跳两下 |
 | 按住并左右拖动 | 沿屏幕底边移动位置，位置会记住 |
-| 右键角色 | 快捷菜单：说话、喂饭、开始/停止散步、隐藏、退出 |
-| 菜单栏的鲸鱼图标 | 说话、喂饭、自动散步、回到屏幕中央、隐藏、音效、生活提醒、开机自启、关于、退出 |
+| 右键角色 | 快捷菜单：说话、喂饭、AI 对话、配置 DeepSeek API、开始/停止散步、隐藏、退出 |
+| 菜单栏的鲸鱼图标 | 说话、喂饭、AI 对话、配置 DeepSeek API、自动散步、回到屏幕中央、隐藏、音效、生活提醒、开机自启、关于、退出 |
 | 自动行为 | 待机、散步、奔跑；撞到屏幕边缘自动掉头 |
 
 ### 开机自启
@@ -64,6 +64,54 @@
 ```
 
 `login-item:status=enabled` 表示已生效。以上命令需要在 `./build.sh` 构建出 App 之后执行。
+
+## DeepSeek AI 对话
+
+右键小鲸或点菜单栏鲸鱼图标，选择 **AI 对话（剩余 N 次）**，会打开一个独立的聊天窗口。可以自由输入问题，回答来自 DeepSeek 官方 API 的 `deepseek-flash` 模型（DeepSeek-V4.1-Flash）。
+
+![AI 对话窗口](docs/previews/preview-chat.png)
+
+### 对话次数规则
+
+- 初始可用次数为 **0**，必须先喂白米饭；
+- 每完成一次喂饭，会根据小鲸的“心情”随机增加 **0～2 次**；
+- 每成功回答一个问题消耗 **1 次**；
+- 接口报错、网络失败不会扣次数；
+- 剩余次数直接显示在菜单项 **AI 对话（剩余 N 次）** 的文字后面，也显示在聊天窗口右上角；
+- 次数保存在本机 `UserDefaults`，重启 App 不会清零。
+- 聊天窗口保持打开时也可以继续喂饭，次数会实时刷新。
+
+### 配置 DeepSeek API Key
+
+不需要改代码。两种方式任选：
+
+**方式一：界面配置（推荐）**
+
+右键小鲸或菜单栏鲸鱼图标 → **配置 DeepSeek API…** → 粘贴 `sk-...` → 保存。
+
+**方式二：直接编辑配置文件**
+
+真机路径：
+
+```text
+~/Library/Application Support/ClaudePet/config.json
+```
+
+文件内容：
+
+```json
+{
+  "api_key": "sk-你的-DEEPSEEK-KEY",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash"
+}
+```
+
+也可以参考仓库里的 [config.example.json](config.example.json)。文件权限会设为 `600`，只保存在本机，不会进入 Git 仓库。
+
+可选：设置环境变量 `DEEPSEEK_API_KEY` 可覆盖配置文件中的 Key，适合开发调试。
+
+> API Key 只在这台 Mac 上使用，应用会直接从本机连接 `https://api.deepseek.com/chat/completions`，没有中转服务器。提问内容和最近几轮对话会发送给 DeepSeek；API 调用产生的费用由你的 DeepSeek 账户承担。
 
 ## 打工人作息提醒
 
@@ -177,17 +225,22 @@ ClaudePet.app                 # 构建后生成，可运行；已被 .gitignore 
 ```text
 .gitignore                    # 忽略构建产物、App Bundle 与本机缓存
 Sources/main.swift            # 原生窗口、菜单栏、拖拽、移动、点击穿透、音效、JS 桥
+Sources/AppConfig.swift       # 本地 API Key / 模型配置
+Sources/DeepSeekClient.swift  # DeepSeek Chat Completions 客户端
+Sources/ChatView.swift        # SwiftUI 对话窗口与对话状态
 web/index.html                # 对话气泡、原图角色、饭碗、交互层
 web/style.css                 # 3cm 尺寸、动画、气泡、粒子
 web/pet.js                    # 随机对话、走/跑状态机、喂饭流程、拖拽、粒子
 assets/claude-chan.jpg        # 你提供的原图
 assets/claude-chan-cutout.png # 原图抠底结果（透明 PNG）
 assets/avatar.png             # 原图脸部头像（透明 PNG）
+config.example.json           # DeepSeek 配置模板，不含真实 Key
 assets/AppIcon.icns           # 用原图生成的应用图标
 tools/makecutout.swift        # Vision 抠图脚本
 tools/makeicon.swift          # 应用图标生成脚本
-build.sh                      # 编译 & 组装 App
+build.sh                      # 编译 & 组装 App（Sources/*.swift）
 docs/                         # README 预览图
+.gitignore                    # 构建产物、App Bundle、本地 Key 配置等
 ```
 
 ## 实现要点
