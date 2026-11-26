@@ -91,7 +91,7 @@ for (i, color) in iconColors.enumerated() {
 }
 
 func drawPreview(_ name: String, at point: NSPoint) {
-    let url = root.appendingPathComponent("docs/previews/preview-\(name).png")
+    let url = root.appendingPathComponent("assets/previews/preview-\(name).png")
     guard let img = NSImage(contentsOf: url) else { return }
     img.draw(in: NSRect(origin: point, size: NSSize(width: 340, height: 240)), from: .zero, operation: .sourceOver, fraction: 1)
 }
@@ -131,5 +131,5 @@ NSBezierPath(roundedRect: pill, xRadius: 13, yRadius: 13).fill()
 
 image.unlockFocus()
 guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else { fatalError("encode") }
-try png.write(to: root.appendingPathComponent("docs/showcase.png"))
+try png.write(to: root.appendingPathComponent("assets/showcase.png"))
 print("wrote showcase")

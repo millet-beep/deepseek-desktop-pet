@@ -128,11 +128,10 @@
       "吃饭的时候不要戳我啦。",
       "饭粒要掉下来了——"
     ],
-    drag: [
-      "哇——要飞起来了！",
-      "轻一点轻一点，我的米饭要洒了！",
-      "这里是哪里？新家吗？",
-      "放我下来也可以，不过这里风景不错。"
+    moveAside: [
+      "这里太挡你干活啦，我去边上待着。",
+      "我挪个位置，不挡你的屏幕。",
+      "收到，鲸鱼自动让路。"
     ],
     run: [
       "冲呀——",
@@ -290,6 +289,36 @@
     event.minutes = hour * 60 + minute;
   }
 
+  // ---------------------------------------------------------------------
+  // Roaming policy
+  // ---------------------------------------------------------------------
+
+  const ROAM = {
+    // Keep-out is a fraction of the visible screen. The bottom strip is left
+    // free so the pet can still walk along the bottom edge.
+    keepOut: { left: 0.24, right: 0.76, top: 0.30, bottom: 0.70 },
+    margin: 14,
+    groundSpeed: 56,
+    runSpeed: 146,
+    airSpeed: 48,
+    descentSpeed: 220,
+    returnSpeed: 180,
+    minTargetDistance: 120,
+    maxPickAttempts: 24,
+    airChance: 0.38,
+    safeReturnDelayMs: 800
+  };
+
+  const BUBBLE_LAYOUT = {
+    halfWidth: 160,
+    topThreshold: 130
+  };
+
+  // The same range is enforced by both native shells before the value reaches
+  // this layer; keep the clamp here too so direct calls can never blow up the
+  // canvas or the hit area.
+  const SCALE_RANGE = { min: 0.8, max: 1.5 };
+
   const LIFE_TIME_ZONE = "Asia/Shanghai";
   const lifeClockFormatter = new Intl.DateTimeFormat("en-GB", {
     timeZone: LIFE_TIME_ZONE,
@@ -431,24 +460,37 @@
 
   const S = {
     mode: "idle",
-    facing: 1,
     wandering: true,
     soundOn: true,
     lifeReminders: true,
+    freeRoam: true,
+    scale: 1,
     hidden: false,
     busy: false,
     dragging: false,
     previewing: false,
+    air: false,
+    metrics: null,
+    screenRect: null,
+    petRect: null,
+    pos: null,
+    target: null,
+    returning: false,
+    arriveWatchdog: null,
+    safeReturnTimer: null,
+    feedFallback: null,
+    pendingFeed: false,
+    roamStats: { ground: 0, air: 0, rejected: 0, returns: 0 },
     lifeDayKey: "",
     firedLife: new Set(),
     lastInteraction: Date.now(),
     behaviorTimer: null,
-    activityTimer: null,
     talkTimer: null,
     bubbleTimer: null,
     typingTimer: null,
     clickTimer: null,
     feedTimers: [],
+    trace: [],
     recentLines: []
   };
 
@@ -458,37 +500,13 @@
 
   function setMode(mode) {
     if (S.mode !== mode) {
-      for (const name of ["idle", "walk", "run", "eat", "talk", "drag"]) {
+      for (const name of ["idle", "walk", "run", "eat", "talk", "drag", "float"]) {
         petWrap.classList.remove(`state-${name}`);
       }
     }
     S.mode = mode;
     petWrap.classList.add(`state-${mode}`);
-    applyFacing();
-    sendMotion();
     sendHitboxSoon();
-  }
-
-  function applyFacing() {
-    // The source artwork is intentionally never mirrored: the Claude badge,
-    // the peace sign and the hair clip must stay exactly as drawn.
-  }
-
-  function flipFacing() {
-    S.facing *= -1;
-    applyFacing();
-    sendMotion();
-  }
-
-  function motionVelocity() {
-    if (!S.wandering || S.busy || S.dragging || S.previewing) return 0;
-    if (S.mode === "walk") return 56 * S.facing;
-    if (S.mode === "run") return 146 * S.facing;
-    return 0;
-  }
-
-  function sendMotion() {
-    post({ type: "setMotion", vx: Math.round(motionVelocity()) });
   }
 
   function sendHitbox() {
@@ -501,63 +519,474 @@
   }
 
   // ---------------------------------------------------------------------
+  // Roam geometry: metrics from the native shell, keep-out, safe targets
+  // ---------------------------------------------------------------------
+
+  function clampValue(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  function trace(event) {
+    S.trace.push(`${event}@${Math.round(performance.now())}`);
+    if (S.trace.length > 16) S.trace.shift();
+  }
+
+  function measurePetRect() {
+    const rect = petWrap.getBoundingClientRect();
+    if (rect.width > 1 && rect.height > 1) {
+      S.petRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height
+      };
+    }
+    return S.petRect;
+  }
+
+  function petPad() {
+    const petHeight = S.petRect ? S.petRect.height : (2.78 / 2.54 * 96);
+    return Math.max(0, (window.innerHeight - petHeight) / 2);
+  }
+
+  /// The window itself stays on screen vertically (macOS refuses to move it
+  /// above the menu bar), so near the top the pet additionally slides up
+  /// inside the transparent canvas.
+  function petTopOffset(windowY) {
+    const pad = petPad();
+    const lift = Math.max(0, Math.min(pad, pad - windowY));
+    return pad - lift;
+  }
+
+  /// Convert a y in metrics space into one relative to the top of the current
+  /// screen. Screen-local metrics have y=0 there; global metrics carry the
+  /// screen's offset in `screenRect.y`. Keeping this here means the global
+  /// migration only needs to change the native layer.
+  function localScreenY(y) {
+    const screen = S.screenRect || { y: 0 };
+    return y - screen.y;
+  }
+
+  function petScreenRect(pos) {
+    const point = pos || S.pos;
+    if (!point) return null;
+    const rect = S.petRect || { left: 113, top: 133, width: 113, height: 105 };
+    return {
+      x: point.x + rect.left,
+      y: point.y + petTopOffset(localScreenY(point.y)),
+      w: rect.width,
+      h: rect.height
+    };
+  }
+
+  function keepOutRect() {
+    if (!S.metrics) return null;
+    const screen = S.screenRect || { x: 0, y: 0, w: S.metrics.screen.w, h: S.metrics.screen.h };
+    const keep = ROAM.keepOut;
+    return {
+      x: screen.x + screen.w * keep.left,
+      y: screen.y + screen.h * keep.top,
+      w: screen.w * (keep.right - keep.left),
+      h: screen.h * (keep.bottom - keep.top)
+    };
+  }
+
+  function overlapsKeepOut(rect) {
+    const keep = keepOutRect();
+    if (!keep || !rect) return false;
+    const margin = ROAM.margin;
+    return rect.x < keep.x + keep.w + margin && keep.x < rect.x + rect.w + margin &&
+           rect.y < keep.y + keep.h + margin && keep.y < rect.y + rect.h + margin;
+  }
+
+  function isUnsafeAt(pos) {
+    if (!S.metrics) return false;
+    const rect = petScreenRect(pos);
+    return rect ? overlapsKeepOut(rect) : false;
+  }
+
+  function isTargetSafe(x, y) {
+    if (!S.metrics) return false;
+    return !isUnsafeAt({ x, y });
+  }
+
+  function clampTarget(x, y) {
+    const bounds = S.metrics.bounds;
+    return {
+      x: clampValue(x, bounds.minX, bounds.maxX),
+      y: clampValue(y, bounds.minY, bounds.maxY)
+    };
+  }
+
+  /// Nearest window origin that pushes the pet's visual box out of the
+  /// keep-out rectangle, preferring the smallest displacement.
+  function nearestSafeTarget(pos) {
+    if (!S.metrics) return null;
+    const point = pos || S.pos;
+    if (!point) return null;
+    const rect = petScreenRect(point);
+    if (!rect || !overlapsKeepOut(rect)) return null;
+
+    const keep = keepOutRect();
+    const pet = S.petRect || { left: 113, top: 133, width: 113, height: 105 };
+    // One extra pixel so a candidate that lands exactly on the margin is not
+    // rejected by floating-point rounding.
+    const margin = ROAM.margin + 1;
+    const candidates = [
+      { x: keep.x - margin - pet.width - pet.left, y: point.y },
+      { x: keep.x + keep.w + margin - pet.left, y: point.y },
+      { x: point.x, y: keep.y - margin - pet.height - pet.top },
+      { x: point.x, y: keep.y + keep.h + margin - pet.top }
+    ];
+
+    let best = null;
+    for (const candidate of candidates) {
+      const target = clampTarget(candidate.x, candidate.y);
+      if (!isTargetSafe(target.x, target.y)) continue;
+      const distance = Math.hypot(target.x - point.x, target.y - point.y);
+      if (!best || distance < best.distance) {
+        best = { x: target.x, y: target.y, distance: distance };
+      }
+    }
+
+    if (!best) {
+      const fallback = clampTarget(point.x, S.metrics.groundY);
+      if (isTargetSafe(fallback.x, fallback.y)) {
+        best = {
+          x: fallback.x,
+          y: fallback.y,
+          distance: Math.abs(fallback.y - point.y)
+        };
+      }
+    }
+    return best;
+  }
+
+  function randomTarget() {
+    if (!S.metrics) return null;
+    measurePetRect();
+    const bounds = S.metrics.bounds;
+    const wantsGround =
+      (!S.freeRoam || (S.air && Math.random() < 0.5) || Math.random() >= ROAM.airChance);
+
+    if (wantsGround) {
+      S.roamStats.ground += 1;
+      const x = rand(bounds.minX, bounds.maxX);
+      const far = S.pos ? Math.abs(x - S.pos.x) : 0;
+      const mode = far > 300 && Math.random() < 0.35 ? "run" : "walk";
+      return { x: x, y: S.metrics.groundY, mode: mode };
+    }
+
+    S.roamStats.air += 1;
+    const preferTop = Math.random() < 0.15;
+    for (let attempt = 0; attempt < ROAM.maxPickAttempts; attempt += 1) {
+      const x = rand(bounds.minX, bounds.maxX);
+      const y = preferTop && attempt < 8
+        ? bounds.minY
+        : rand(bounds.minY, Math.max(bounds.minY, bounds.maxY - 60));
+      if (!isTargetSafe(x, y)) {
+        S.roamStats.rejected += 1;
+        continue;
+      }
+      if (S.pos && Math.hypot(x - S.pos.x, y - S.pos.y) < ROAM.minTargetDistance) {
+        S.roamStats.rejected += 1;
+        continue;
+      }
+      return { x: x, y: y, mode: "float" };
+    }
+
+    // Fallback: a point against one of the side bands.
+    const useLeft = Math.random() < 0.5;
+    const x = useLeft ? bounds.minX : bounds.maxX;
+    const y = rand(bounds.minY, Math.max(bounds.minY, S.metrics.groundY - 40));
+    const side = clampTarget(x, y);
+    if (isTargetSafe(side.x, side.y)) {
+      return { x: side.x, y: side.y, mode: "float" };
+    }
+    return {
+      x: clampValue((bounds.minX + bounds.maxX) / 2, bounds.minX, bounds.maxX),
+      y: S.metrics.groundY,
+      mode: "walk"
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // Movement driver (target based; the native shell integrates the window)
+  // ---------------------------------------------------------------------
+
+  function moveTo(target, speed) {
+    if (!target || !S.metrics) return;
+    trace(`moveTo:${Math.round(target.x)},${Math.round(target.y)}`);
+    const point = clampTarget(target.x, target.y);
+    clearTimeout(S.arriveWatchdog);
+    S.arriveWatchdog = null;
+    S.target = { x: point.x, y: point.y };
+    S.returning = false;
+    // Stay in the floating look while descending from the air; the native
+    // position stream clears it once the pet actually reaches the ground.
+    const currentAir = S.pos ? S.pos.y < S.metrics.groundY - 10 : false;
+    S.air = currentAir || point.y < S.metrics.groundY - 10;
+    petWrap.classList.toggle("is-air", S.air);
+
+    const targetAir = point.y < S.metrics.groundY - 10;
+    const mode = target.mode || (targetAir ? "float" : "walk");
+    let pace = speed;
+    if (!pace) {
+      if (mode === "run") pace = ROAM.runSpeed;
+      else if (targetAir) pace = ROAM.airSpeed;
+      else if (currentAir) pace = ROAM.descentSpeed;
+      else pace = ROAM.groundSpeed;
+    }
+    // Gliding down from the air keeps the floating pose even though the
+    // destination is on the ground.
+    setMode(!targetAir && currentAir ? "float" : mode);
+    post({
+      type: "moveTo",
+      x: Math.round(point.x * 10) / 10,
+      y: Math.round(point.y * 10) / 10,
+      speed: pace
+    });
+
+    const distance = S.pos ? Math.hypot(point.x - S.pos.x, point.y - S.pos.y) : 0;
+    S.arriveWatchdog = setTimeout(() => {
+      S.arriveWatchdog = null;
+      if (S.target) onArrived();
+    }, Math.max(1500, (distance / Math.max(1, pace)) * 1000 + 1200));
+  }
+
+  function stopRoam() {
+    trace('stop');
+    if (S.pendingFeed) {
+      S.pendingFeed = false;
+      clearTimeout(S.feedFallback);
+      S.feedFallback = null;
+    }
+    S.target = null;
+    S.returning = false;
+    clearTimeout(S.arriveWatchdog);
+    S.arriveWatchdog = null;
+    clearTimeout(S.safeReturnTimer);
+    S.safeReturnTimer = null;
+    post({ type: "stop" });
+  }
+
+  function onArrived() {
+    trace('arrived');
+    clearTimeout(S.arriveWatchdog);
+    S.arriveWatchdog = null;
+    if (S.target) S.pos = { x: S.target.x, y: S.target.y };
+    S.target = null;
+    const wasReturning = S.returning;
+    S.returning = false;
+    if (wasReturning) S.roamStats.returns += 1;
+
+    if (S.pendingFeed) {
+      S.pendingFeed = false;
+      clearTimeout(S.feedFallback);
+      S.feedFallback = null;
+      beginFeed();
+      return;
+    }
+    if (S.busy || S.dragging || S.previewing) return;
+    setMode(S.air ? "float" : "idle");
+    scheduleBehavior(rand(2400, 5200));
+  }
+
+  function onPosition(x, y) {
+    if (typeof x !== "number" || typeof y !== "number" ||
+        !Number.isFinite(x) || !Number.isFinite(y)) return;
+    S.pos = { x: x, y: y };
+    if (!S.metrics) return;
+    S.air = y < S.metrics.groundY - 6;
+    petWrap.classList.toggle("is-air", S.air);
+    if (!S.target && !S.busy && !S.dragging && !S.previewing) {
+      const idleMode = S.air ? "float" : "idle";
+      if (S.mode !== idleMode && (S.mode === "idle" || S.mode === "float")) {
+        setMode(idleMode);
+      }
+    }
+    updatePetLift();
+  }
+
+  function scheduleSafeReturn(delay) {
+    clearTimeout(S.safeReturnTimer);
+    S.safeReturnTimer = null;
+    if (!S.metrics) return;
+    S.safeReturnTimer = setTimeout(() => {
+      S.safeReturnTimer = null;
+      ensureSafe();
+    }, delay == null ? ROAM.safeReturnDelayMs : delay);
+  }
+
+  /// If the pet currently overlaps the keep-out (for example after a drag),
+  /// move it to the nearest safe point. Returns true when a move was started.
+  function ensureSafe() {
+    trace('ensureSafe');
+    if (!S.metrics || !S.pos) return false;
+    if (S.busy || S.dragging || S.previewing) return false;
+    // Never hijack an intentional movement (feeding descent, autonomous
+    // target, or another safe-return already in flight).
+    if (S.target || S.pendingFeed || S.returning) return false;
+    if (!isUnsafeAt(S.pos)) return false;
+
+    const target = S.freeRoam
+      ? nearestSafeTarget(S.pos)
+      : clampTarget(S.pos.x, S.metrics.groundY);
+    if (!target || !isTargetSafe(target.x, target.y)) return false;
+
+    clearBehaviorTimers();
+    if (Math.random() < 0.5) say(pickLine("moveAside"), { duration: 2400 });
+    const mode = S.freeRoam && target.y < S.metrics.groundY - 10 ? "float" : "walk";
+    moveTo({ x: target.x, y: target.y, mode: mode }, ROAM.returnSpeed);
+    S.returning = true;
+    return true;
+  }
+
+  function setMetrics(metrics, x, y) {
+    if (!metrics || !metrics.bounds || !metrics.screen) return;
+    S.metrics = metrics;
+    // `screenRect` locates the current screen inside the metrics space. Older
+    // shells omit it and use screen-local metrics, where the screen starts at
+    // (0,0) with the full width/height.
+    S.screenRect = metrics.screenRect || {
+      x: 0, y: 0, w: metrics.screen.w, h: metrics.screen.h
+    };
+    measurePetRect();
+    if (Number.isFinite(x) && Number.isFinite(y)) onPosition(x, y);
+    else updatePetLift();
+    scheduleSafeReturn(ROAM.safeReturnDelayMs);
+  }
+
+  /// Keeps the speech bubble fully on screen: it flips below the pet near the
+  /// top edge and slides horizontally when the pet is close to a side edge.
+  function updateBubbleLayout() {
+    if (S.dragging || !S.metrics || !S.petRect || !S.pos) return;
+    const pet = S.petRect;
+    const localY = localScreenY(S.pos.y);
+    const petTop = localY + petTopOffset(localY);
+    const petCenterX = S.pos.x + pet.left + pet.width / 2;
+    const screen = S.screenRect || { x: 0, y: 0, w: S.metrics.screen.w, h: S.metrics.screen.h };
+    const threshold = bubble.classList.contains("below")
+      ? BUBBLE_LAYOUT.topThreshold + 40
+      : BUBBLE_LAYOUT.topThreshold;
+    bubble.classList.toggle("below", petTop < threshold);
+
+    // A shared screen edge only constrains the bubble if its full height
+    // cannot fit across it (for example when the display tops are staggered).
+    const bubbleTop = S.pos.y + bubble.offsetTop;
+    const bubbleBottom = bubbleTop + bubble.offsetHeight;
+    const rows = (S.metrics.screenRects || [screen])
+      .filter(rect => bubbleTop >= rect.y && bubbleBottom <= rect.y + rect.h)
+      .sort((a, b) => a.x - b.x);
+    const spans = [];
+    for (const rect of rows) {
+      const last = spans[spans.length - 1];
+      if (last && rect.x <= last.right) last.right = Math.max(last.right, rect.x + rect.w);
+      else spans.push({ left: rect.x, right: rect.x + rect.w });
+    }
+    const span = spans.find(row => petCenterX >= row.left && petCenterX <= row.right)
+      || { left: screen.x, right: screen.x + screen.w };
+    const windowWidth = window.innerWidth || 0;
+    const windowCenterX = S.pos.x + windowWidth / 2;
+    const half = Math.min(BUBBLE_LAYOUT.halfWidth, windowWidth / 2);
+    const canvasLeft = S.pos.x + half;
+    const canvasRight = S.pos.x + windowWidth - half;
+    const leftLimit = clampValue(span.left + half + 8, canvasLeft, canvasRight);
+    const rightLimit = clampValue(span.right - half - 8, leftLimit, canvasRight);
+    const targetCenter = clampValue(petCenterX, leftLimit, rightLimit);
+    bubble.style.setProperty("--bubble-shift",
+                             `${Math.round(targetCenter - windowCenterX)}px`);
+  }
+
+  function updatePetLift() {
+    if (!S.petRect) return;
+    const y = S.pos ? localScreenY(S.pos.y) : 0;
+    const pad = petPad();
+    const lift = Math.max(0, pad - petTopOffset(y));
+    document.documentElement.style.setProperty("--pet-lift", `${lift}px`);
+    petWrap.classList.toggle("is-lifted", lift > 1);
+    measurePetRect();
+    sendHitboxSoon();
+    updateBubbleLayout();
+  }
+
+  function setScale(scale) {
+    const value = Number(scale);
+    if (!Number.isFinite(value) || value <= 0) return;
+    const clamped = clampValue(value, SCALE_RANGE.min, SCALE_RANGE.max);
+    S.scale = clamped;
+    document.documentElement.style.setProperty("--pet-scale", String(clamped));
+    measurePetRect();
+    updatePetLift();
+    if (!S.busy) {
+      stopRoam();
+      scheduleBehavior(rand(600, 1400));
+    }
+    scheduleSafeReturn(ROAM.safeReturnDelayMs);
+  }
+
+  function setFreeRoam(enabled) {
+    S.freeRoam = !!enabled;
+    if (!S.freeRoam && S.air && S.metrics && !S.busy && !S.dragging) {
+      const x = S.pos ? S.pos.x : (S.metrics.bounds.minX + S.metrics.bounds.maxX) / 2;
+      const target = clampTarget(x, S.metrics.groundY);
+      moveTo({ x: target.x, y: target.y, mode: "float" }, ROAM.descentSpeed);
+      return;
+    }
+    if (!S.busy && !S.dragging) {
+      stopRoam();
+      scheduleBehavior(rand(600, 1600));
+    }
+  }
+
+  // ---------------------------------------------------------------------
   // Autonomous behaviour
   // ---------------------------------------------------------------------
 
   function clearBehaviorTimers() {
     clearTimeout(S.behaviorTimer);
-    clearTimeout(S.activityTimer);
     S.behaviorTimer = null;
-    S.activityTimer = null;
   }
 
   function scheduleBehavior(delay) {
     clearTimeout(S.behaviorTimer);
     S.behaviorTimer = null;
-    if (!S.wandering || S.busy || S.dragging || S.previewing) return;
+    if (!S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
     const wait = delay == null ? rand(3200, 7200) : delay;
-    S.behaviorTimer = setTimeout(decideActivity, wait);
+    S.behaviorTimer = setTimeout(() => {
+      S.behaviorTimer = null;
+      if (ensureSafe()) return;
+      decideActivity();
+    }, wait);
   }
 
   function decideActivity() {
-    if (!S.wandering || S.busy || S.dragging || S.previewing) return;
+    if (!S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
 
     const roll = Math.random();
-    if (roll < 0.42) {
-      setMode("idle");
+    if (roll < 0.32) {
+      setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2400, 5200));
-    } else if (roll < 0.84) {
-      beginWalk();
-    } else {
-      beginRun();
+      return;
     }
+    beginRoam();
   }
 
-  function beginWalk() {
+  function beginRoam() {
     clearBehaviorTimers();
-    if (Math.random() < 0.38) flipFacing();
-    setMode("walk");
-    maybeSayStateLine("walk");
-    scheduleStop(rand(2600, 6200));
-  }
-
-  function beginRun() {
-    clearBehaviorTimers();
-    if (Math.random() < 0.45) flipFacing();
-    setMode("run");
-    maybeSayStateLine("run");
-    scheduleStop(rand(1700, 3600));
-  }
-
-  function scheduleStop(delay) {
-    clearTimeout(S.activityTimer);
-    S.activityTimer = setTimeout(() => {
-      if (S.busy || S.dragging || S.previewing) return;
-      if (S.mode === "walk" || S.mode === "run") {
-        setMode("idle");
-        scheduleBehavior(rand(2200, 5200));
-      }
-    }, delay);
+    if (!S.metrics) {
+      scheduleBehavior(rand(2400, 5200));
+      return;
+    }
+    const target = randomTarget();
+    if (!target) {
+      scheduleBehavior(rand(2400, 5200));
+      return;
+    }
+    if (target.mode === "walk" || target.mode === "run") {
+      maybeSayStateLine(target.mode);
+    }
+    moveTo(target);
   }
 
   function maybeSayStateLine(category) {
@@ -578,7 +1007,7 @@
   }
 
   function say(text, options = {}) {
-    if (!text) return;
+    if (S.dragging || !text) return;
     clearBubbleTimers();
     bubbleText.textContent = "";
     bubble.classList.add("show");
@@ -691,27 +1120,32 @@
   }
 
   function talkFor(text, duration = 1700) {
+    trace('talkFor');
+    if (S.pendingFeed) return;
     clearTalkTimer();
     clearBehaviorTimers();
+    stopRoam();
     S.busy = true;
     setMode("talk");
     say(text);
     playSound("boop");
     spawnFx("heart", 2, headOrigin());
     S.talkTimer = setTimeout(() => {
-      if (S.dragging || S.mode === "eat") return;
+      if (S.dragging || S.mode === "eat" || S.pendingFeed) return;
       S.busy = false;
-      setMode("idle");
+      setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2600, 6000));
+      scheduleSafeReturn(300);
     }, duration);
   }
 
   function notifyLife(event) {
+    trace('life');
     const text = chooseLine(event.lines);
     const effect = event.fx || "spark";
     const effectCount = effect === "rice" ? 6 : 4;
 
-    if (S.mode === "eat") {
+    if (S.mode === "eat" || S.pendingFeed) {
       say(text, { duration: 7000, typeSpeed: 19 });
       playSound(event.sound || "boop");
       spawnFx(effect, effectCount, headOrigin());
@@ -720,16 +1154,18 @@
 
     clearBehaviorTimers();
     clearTalkTimer();
+    stopRoam();
     S.busy = true;
     setMode("talk");
     say(text, { duration: 7200, typeSpeed: 19 });
     playSound(event.sound || "boop");
     spawnFx(effect, effectCount, headOrigin());
     S.talkTimer = setTimeout(() => {
-      if (S.dragging) return;
+      if (S.dragging || S.pendingFeed) return;
       S.busy = false;
-      setMode("idle");
+      setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2800, 5200));
+      scheduleSafeReturn(300);
     }, 2800);
   }
 
@@ -754,7 +1190,7 @@
   }
 
   function handleTap() {
-    if (S.dragging) return;
+    if (S.dragging || S.pendingFeed) return;
     S.lastInteraction = Date.now();
     hideHint();
 
@@ -824,14 +1260,45 @@
   }
 
   function feed() {
+    trace('feed');
     if (S.dragging) return;
     if (S.mode === "eat" && S.busy) return;
+    if (S.pendingFeed) return;
 
     S.lastInteraction = Date.now();
     hideHint();
     clearBehaviorTimers();
     clearTalkTimer();
     cancelFeed();
+    stopRoam();
+    S.busy = true;
+
+    // Floating? Come down to the ground first, then eat there.
+    if (S.air && S.metrics) {
+      S.pendingFeed = true;
+      const x = S.pos ? S.pos.x : (S.metrics.bounds.minX + S.metrics.bounds.maxX) / 2;
+      const target = clampTarget(x, S.metrics.groundY);
+      const height = S.pos ? Math.max(0, S.metrics.groundY - S.pos.y) : 200;
+      const pace = Math.max(ROAM.descentSpeed, height / 1.2);
+      moveTo({ x: target.x, y: target.y, mode: "float" }, pace);
+      clearTimeout(S.feedFallback);
+      S.feedFallback = setTimeout(() => {
+        if (!S.pendingFeed) return;
+        S.pendingFeed = false;
+        S.feedFallback = null;
+        beginFeed();
+      }, (height / pace) * 1000 + 1600);
+      return;
+    }
+
+    beginFeed();
+  }
+
+  function beginFeed() {
+    trace('beginFeed');
+    S.pendingFeed = false;
+    clearTimeout(S.feedFallback);
+    S.feedFallback = null;
     S.busy = true;
 
     petWrap.classList.remove(
@@ -872,8 +1339,9 @@
         petWrap.classList.remove("bite-1", "bite-2", "bite-3", "bite-4", "bowl-empty");
         if (!S.dragging) {
           S.busy = false;
-          setMode("idle");
+          setMode(S.air ? "float" : "idle");
           scheduleBehavior(rand(2600, 5600));
+          scheduleSafeReturn(300);
         }
       }, 500);
     }, 6500);
@@ -890,6 +1358,8 @@
   hitArea.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    clearTimeout(S.safeReturnTimer);
+    S.safeReturnTimer = null;
     dragState = {
       pointerId: event.pointerId,
       screenX: event.screenX,
@@ -915,19 +1385,23 @@
       clearBehaviorTimers();
       clearTalkTimer();
       cancelFeed();
+      S.pendingFeed = false;
+      clearTimeout(S.feedFallback);
+      S.feedFallback = null;
+      clearTimeout(S.arriveWatchdog);
+      S.arriveWatchdog = null;
+      S.target = null;
+      S.returning = false;
       S.busy = true;
       S.dragging = true;
       S.lastInteraction = Date.now();
       setMode("drag");
+      hideBubble();
       post({
         type: "dragStart",
         screenX: dragState.screenX,
         screenY: dragState.screenY
       });
-      hideBubble();
-      if (Math.random() < 0.55) {
-        say(pickLine("drag"), { duration: 2000 });
-      }
     }
 
     if (dragState.started) {
@@ -942,9 +1416,12 @@
       post({ type: "dragEnd" });
       S.dragging = false;
       S.busy = false;
-      setMode("idle");
+      setMode(S.air ? "float" : "idle");
       S.lastInteraction = Date.now();
-      scheduleBehavior(rand(2200, 4200));
+      // Let the native position report arrive, then move out of the keep-out
+      // if the user dropped the pet on top of the central work area.
+      setTimeout(() => scheduleSafeReturn(ROAM.safeReturnDelayMs), 250);
+      scheduleBehavior(rand(2600, 4600));
       spawnFx("dust", 2, footOrigin());
     }
     dragState = null;
@@ -991,13 +1468,13 @@
     S.wandering = !!enabled;
     if (!S.wandering) {
       clearBehaviorTimers();
-      if (S.mode === "walk" || S.mode === "run") {
-        setMode("idle");
+      stopRoam();
+      if (S.mode === "walk" || S.mode === "run" || S.mode === "float") {
+        setMode(S.air ? "float" : "idle");
       }
     } else {
       scheduleBehavior(rand(1600, 3600));
     }
-    sendMotion();
     post({ type: "settings", wandering: S.wandering });
   }
 
@@ -1015,6 +1492,7 @@
 
   function setHidden(hidden) {
     S.hidden = !!hidden;
+    if (S.hidden) stopRoam();
   }
 
   function welcome() {
@@ -1024,6 +1502,7 @@
     }
     S.hidden = false;
     S.lastInteraction = Date.now();
+    stopRoam();
     S.busy = true;
     setMode("talk");
     say(`${greetingForNow()}我是小鲸。单击我会说话，双击请我吃白米饭～`, { duration: 4600 });
@@ -1031,21 +1510,21 @@
     spawnFx("spark", 5, headOrigin());
     S.talkTimer = setTimeout(() => {
       S.busy = false;
-      setMode("idle");
+      setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2600, 4200));
+      scheduleSafeReturn(300);
     }, 2800);
-  }
-
-  function onBounce() {
-    if (S.dragging || S.previewing) return;
-    S.facing *= -1;
-    applyFacing();
-    sendMotion();
-    if (S.mode === "run") spawnFx("dust", 3, footOrigin());
   }
 
   function onRecenter() {
     clearBehaviorTimers();
+    clearTalkTimer();
+    clearTimeout(S.arriveWatchdog);
+    S.arriveWatchdog = null;
+    S.target = null;
+    S.returning = false;
+    S.air = false;
+    petWrap.classList.remove("is-air");
     if (!S.busy) {
       setMode("idle");
       scheduleBehavior(rand(2200, 4200));
@@ -1061,6 +1540,7 @@
         say("我回来啦，打工人。", { duration: 2600 });
         scheduleBehavior(rand(2000, 4000));
       }
+      scheduleSafeReturn(300);
     }
   }
 
@@ -1074,11 +1554,24 @@
     clearBehaviorTimers();
     clearTalkTimer();
     clearTimeout(S.clickTimer);
+    clearTimeout(S.arriveWatchdog);
+    S.arriveWatchdog = null;
+    S.target = null;
+    S.returning = false;
+    stopRoam();
     cancelFeed();
     hideBubble();
     S.busy = false;
     S.dragging = false;
-    petWrap.classList.remove("is-happy", "bowl-show");
+    S.air = false;
+    petWrap.classList.remove("is-happy", "bowl-show", "is-air");
+
+    if (mode === "float") {
+      S.air = true;
+      petWrap.classList.add("is-air");
+      setMode("float");
+      return;
+    }
 
     if (mode === "eat") {
       S.busy = true;
@@ -1115,6 +1608,37 @@
   }
 
   // ---------------------------------------------------------------------
+  // Debug helpers (smoke test / snapshot tooling)
+  // ---------------------------------------------------------------------
+
+  function debugState() {
+    return JSON.stringify({
+      mode: S.mode,
+      scale: S.scale,
+      busy: S.busy,
+      pendingFeed: S.pendingFeed,
+      air: S.air,
+      trace: S.trace,
+      freeRoam: S.freeRoam,
+      returning: S.returning,
+      pos: S.pos,
+      target: S.target,
+      metrics: S.metrics,
+      petRect: S.petRect,
+      petScreen: petScreenRect(S.pos),
+      bubbleBelow: bubble.classList.contains("below"),
+      bubbleShift: bubble.style.getPropertyValue("--bubble-shift"),
+      bubbleRect: (() => {
+        const rect = bubble.getBoundingClientRect();
+        return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+      })(),
+      unsafe: isUnsafeAt(S.pos),
+      keepOut: keepOutRect(),
+      stats: S.roamStats
+    });
+  }
+
+  // ---------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------
 
@@ -1127,13 +1651,23 @@
   setInterval(checkLifeSchedule, 30000);
 
   setTimeout(() => {
+    measurePetRect();
+    updatePetLift();
     sendHitbox();
     post({ type: "ready" });
     if (!S.previewing) scheduleBehavior(rand(4500, 7000));
   }, 280);
 
-  window.addEventListener("resize", sendHitbox);
-  window.addEventListener("load", sendHitbox);
+  window.addEventListener("resize", () => {
+    measurePetRect();
+    updatePetLift();
+    sendHitbox();
+  });
+  window.addEventListener("load", () => {
+    measurePetRect();
+    updatePetLift();
+    sendHitbox();
+  });
 
   window.PetAPI = {
     sayRandom: () => {
@@ -1150,19 +1684,64 @@
     setSound,
     setLifeReminders,
     setHidden,
+    setFreeRoam,
+    setMetrics,
+    setScale,
+    onPosition,
+    onArrived,
     checkLifeSchedule,
     welcome,
-    onBounce,
     onRecenter,
     onShown,
     preview,
     hideBubble,
+    debugState,
+    debugDrop: () => {
+      scheduleSafeReturn(0);
+      return true;
+    },
+    debugSafeTargetTest: () => {
+      if (!S.metrics) return 'no-metrics';
+      const b = S.metrics.bounds;
+      const points = [
+        { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 },
+        { x: b.minX, y: b.minY },
+        { x: b.maxX, y: b.maxY }
+      ];
+      return JSON.stringify(points.map((point) => ({
+        point: point,
+        unsafe: isUnsafeAt(point),
+        safe: nearestSafeTarget(point)
+      })));
+    },
+    debugFloat: () => {
+      if (!S.metrics) return false;
+      S.previewing = false;
+      S.busy = false;
+      S.dragging = false;
+      clearBehaviorTimers();
+      // Deterministic top-center perch, useful for smoke tests and previews.
+      const bounds = S.metrics.bounds;
+      const target = {
+        x: (bounds.minX + bounds.maxX) / 2,
+        y: bounds.minY,
+        mode: "float"
+      };
+      moveTo(target, 320);
+      return true;
+    },
     debugWalk: () => {
       S.previewing = false;
       S.busy = false;
       S.dragging = false;
       clearBehaviorTimers();
-      beginWalk();
+      if (!S.metrics) return false;
+      const target = clampTarget(
+        rand(S.metrics.bounds.minX, S.metrics.bounds.maxX),
+        S.metrics.groundY
+      );
+      moveTo({ x: target.x, y: target.y, mode: "walk" });
+      return true;
     }
   };
 })();

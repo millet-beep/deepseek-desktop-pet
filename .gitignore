@@ -69,8 +69,29 @@ xcuserdata/
 *.orig
 *.rej
 
+# ---------------------------------------------------------------------------
+# AI 工具专属说明与本地状态；通用贡献规范保留 AGENTS.md
+# ---------------------------------------------------------------------------
+CLAUDE.md
+GEMINI.md
+COPILOT.md
+.claude/
+.codex/
+.agents/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.aider*
+.continue/
+.roo/
+.kilocode/
+.opencode/
+.workbuddy-ai/
+.github/copilot-instructions.md
+
 # 说明：以下内容需要纳入版本管理，已刻意不忽略：
 #   Sources/、web/、assets/ 中的原始图片与抠图成品、
-#   sounds/ 音效、docs/ 预览图、Info.plist、build.sh、tools/、
+#   sounds/ 音效、assets/ 预览图、Info.plist、build.sh、tools/、
 #   windows/ 下的 Electron 源码、package-lock.json、installer.nsi、
 #   windows/assets/ 图标、windows/renderer/chat.*

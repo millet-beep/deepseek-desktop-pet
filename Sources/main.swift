@@ -5,10 +5,15 @@ import ServiceManagement
 // MARK: - Constants
 
 private enum PetConfig {
-    static let windowWidth: CGFloat = 340
-    static let windowHeight: CGFloat = 240
-    static let edgeSlack: CGFloat = 20
-    static let screenBottomOverlap: CGFloat = 8
+    /// Invisible canvas. It is deliberately larger than the character so the
+    /// pet and its bubble can reach every screen edge.
+    static let windowWidth: CGFloat = 560
+    static let windowHeight: CGFloat = 440
+    /// CSS `cm` is defined as 96 px per inch; these are the unscaled sizes of
+    /// the 3cm x 2.78cm artwork in points (CSS px == points here).
+    static let basePetWidth: CGFloat = 3.0 / 2.54 * 96.0
+    static let basePetHeight: CGFloat = 2.78 / 2.54 * 96.0
+    static let petBottomOverlap: CGFloat = 6
 }
 
 // MARK: - Panel
@@ -18,6 +23,39 @@ private enum PetConfig {
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    private(set) var dragMouseDown: NSPoint?
+    private(set) var dragPointer: NSPoint?
+    var traceDragGeometry = false
+    var dragDesiredOrigin: NSPoint?
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        var constrained = super.constrainFrameRect(frameRect, to: screen)
+        // A delayed screen-layout adjustment can carry an old frame back from
+        // the window server while the transparent canvas straddles displays.
+        // During a drag, the pointer-derived origin is the authoritative one.
+        if let desired = dragDesiredOrigin {
+            constrained.origin = desired
+        }
+        if traceDragGeometry {
+            NSLog("ClaudePet dragTrace CONSTRAIN input=\(frameRect) output=\(constrained) screen=\(String(describing: screen?.localizedName)) current=\(frame)")
+        }
+        return constrained
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            let point = convertPoint(toScreen: event.locationInWindow)
+            dragMouseDown = point
+            dragPointer = point
+        case .leftMouseDragged, .leftMouseUp:
+            dragPointer = convertPoint(toScreen: event.locationInWindow)
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
 }
 
 // MARK: - App delegate
@@ -34,20 +72,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private var moveTimer: Timer?
     private var cursorTimer: Timer?
-    private var velocity: CGFloat = 0
+    /// Target window origin in canonical screen space (see `canonicalPoint`).
+    private var moveTarget: CGPoint?
+    private var moveSpeed: CGFloat = 0
     private var lastMoveTime = CACurrentMediaTime()
+    private var lastPosReport: CFTimeInterval = 0
     private var dragging = false
     private var dragStartMouse = NSPoint.zero
     private var dragStartOrigin = NSPoint.zero
-    private var lastBounceTime: CFTimeInterval = 0
+    private var usesSyntheticDrag = false
+    private var dragScreenTop: CGFloat = 0
+    /// Visual top of the pet at drag start, in global desktop space. Near
+    /// the top edge the pet slides inside the canvas, so the window moves more
+    /// slowly than the pointer; tracking the visual position keeps them in sync.
+    private var dragStartPetTop: CGFloat = 0
+    private let traceDrag = ProcessInfo.processInfo.environment["PET_TRACE_DRAG"] == "1"
+    private var dragTraceScreen: NSScreen?
+    private var dragTraceRequest: NSPoint?
+    private var dragTraceSequence = 0
+    /// Display the pet currently belongs to. Positions are global now, so
+    /// this no longer picks a coordinate basis; it selects which screen's
+    /// work area supplies the movement bounds, keep-out and bubble layout.
+    private var activeScreen: NSScreen?
+    private var motionScreen: NSScreen? {
+        activeScreen ?? panel?.screen ?? NSScreen.main
+    }
 
-    /// Interactive region of the pet in screen coordinates. Everything outside
-    /// it is click-through, so the transparent part of the window never blocks
-    /// the desktop.
+    /// Interactive region of the pet in window-local AppKit coordinates
+    /// (bottom-left origin). It is converted to screen space on every poll so
+    /// the hit area follows the window while it moves.
+    private var hitboxLocal = NSRect.zero
     private var hitRect = NSRect.zero
 
     private var soundOn: Bool
     private var lifeReminders: Bool
+    private var freeRoam: Bool
+    private var petScale: CGFloat
+    private var sizeMenuItems: [NSMenuItem] = []
     private var chatQuota: Int
     private var autoWander: Bool {
         didSet {
@@ -61,18 +122,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var pageReady = false
     private var snapshotMode = false
     private var smokeTest = false
+    private var debugDrop = false
+    private var debugDrag = false
+    private var debugLayout = false
+    private var debugEdge = false
+    private var debugTopDrag = false
+    private var debugLeftDrag = false
+    private var debugMultiScreen = false
+    private var debugCrossDrag = false
+    private var debugRightLimit = false
     private var smokeStartX: CGFloat = 0
+    private var smokeStartY: CGFloat = 0
     private var smokeMaxTravel: CGFloat = 0
+    private var smokeMaxTravelY: CGFloat = 0
     private var smokeMotionSeen = false
     private var snapshotIndex = 0
     private var snapshotStates: [(String, Double)] = [
-        ("idle", 0.7), ("walk", 0.9), ("run", 0.9), ("eat", 1.8),
-        ("talk", 1.0), ("life", 1.0), ("happy", 1.0)
+        ("idle", 0.7), ("walk", 0.9), ("run", 0.9), ("float", 1.0),
+        ("eat", 1.8), ("talk", 1.0), ("life", 1.0), ("happy", 1.0)
     ]
 
     override init() {
         soundOn = UserDefaults.standard.object(forKey: "soundOn") as? Bool ?? true
         lifeReminders = UserDefaults.standard.object(forKey: "lifeReminders") as? Bool ?? true
+        freeRoam = UserDefaults.standard.object(forKey: "freeRoam") as? Bool ?? true
+        petScale = min(max(CGFloat(UserDefaults.standard.object(forKey: "petScale") as? Double ?? 1.0), 0.8), 1.5)
         chatQuota = max(0, UserDefaults.standard.integer(forKey: "chatQuota"))
         autoWander = UserDefaults.standard.object(forKey: "autoWander") as? Bool ?? true
         super.init()
@@ -84,6 +158,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSApp.setActivationPolicy(.accessory)
         snapshotMode = ProcessInfo.processInfo.environment["PET_SNAPSHOT_DIR"] != nil
         smokeTest = ProcessInfo.processInfo.environment["PET_SMOKE_TEST"] == "1"
+        debugDrop = ProcessInfo.processInfo.environment["PET_DEBUG_DROP"] == "1"
+        debugDrag = ProcessInfo.processInfo.environment["PET_DEBUG_DRAG"] == "1"
+        debugLayout = ProcessInfo.processInfo.environment["PET_DEBUG_LAYOUT"] == "1"
+        debugEdge = ProcessInfo.processInfo.environment["PET_DEBUG_EDGE"] == "1"
+        debugTopDrag = ProcessInfo.processInfo.environment["PET_DEBUG_TOPDRAG"] == "1"
+        debugLeftDrag = ProcessInfo.processInfo.environment["PET_DEBUG_LEFTDRAG"] == "1"
+        debugMultiScreen = ProcessInfo.processInfo.environment["PET_DEBUG_MULTISCREEN"] == "1"
+        debugCrossDrag = ProcessInfo.processInfo.environment["PET_DEBUG_CROSSDRAG"] == "1"
+        debugRightLimit = ProcessInfo.processInfo.environment["PET_DEBUG_RIGHTLIMIT"] == "1"
         buildPanel()
         buildStatusItem()
         loadSounds()
@@ -101,6 +184,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         if smokeTest {
             runSmokeTest()
+        }
+        if debugDrop {
+            runDropTest()
+        }
+        if debugDrag {
+            runDragTest()
+        }
+        if debugLayout {
+            runLayoutTest()
+        }
+        if debugEdge {
+            runEdgeProbe()
+        }
+        if debugTopDrag {
+            runTopDragProbe()
+        }
+        if debugLeftDrag {
+            runLeftDragProbe()
+        }
+        if debugMultiScreen {
+            runMultiScreenProbe()
+        }
+        if debugCrossDrag {
+            runCrossDragProbe()
+        }
+        if debugRightLimit {
+            runRightLimitProbe()
         }
     }
 
@@ -148,6 +258,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView.menu = NSMenu()
 
         panel.contentView = webView
+        if traceDrag {
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main
+            ) { [weak self] _ in
+                guard let self = self, self.dragging else { return }
+                NSLog("ClaudePet dragTrace SCREEN_CHANGED frame=\(self.panel.frame) screen=\(String(describing: self.panel.screen?.localizedName)) lastRequest=\(String(describing: self.dragTraceRequest)) stack=\(Thread.callStackSymbols.prefix(12))")
+            }
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didMoveNotification, object: panel, queue: .main
+            ) { [weak self] _ in
+                guard let self = self, self.dragging else { return }
+                let actual = self.panel.frame.origin
+                let requested = self.dragTraceRequest
+                let mismatch = requested.map {
+                    abs(actual.x - $0.x) > 1 || abs(actual.y - $0.y) > 1
+                } ?? true
+                NSLog("ClaudePet dragTrace DID_MOVE actual=\(actual) lastRequest=\(String(describing: requested)) mismatch=\(mismatch) sequence=\(self.dragTraceSequence) screen=\(String(describing: self.panel.screen?.localizedName))")
+                if mismatch {
+                    NSLog("ClaudePet dragTrace MOVE_STACK \(Thread.callStackSymbols.prefix(18))")
+                }
+            }
+        }
         placeAtInitialPosition()
         panel.orderFrontRegardless()
         panel.ignoresMouseEvents = true
@@ -155,15 +287,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func placeAtInitialPosition() {
         guard let mainScreen = NSScreen.main else { return }
-        let savedX = UserDefaults.standard.object(forKey: "petX") as? Double
+        let canRestore = !smokeTest &&
+            UserDefaults.standard.integer(forKey: "petLayoutVersion") == 2
+        let savedX = canRestore ? UserDefaults.standard.object(forKey: "petX") as? Double : nil
+        let savedY = canRestore ? UserDefaults.standard.object(forKey: "petY") as? Double : nil
         let mouseScreen = NSScreen.screens.first { screen in
             screen.frame.contains(NSEvent.mouseLocation)
         }
-
-        // Find the screen that contains the saved horizontal position. The pet
-        // must always stand on that screen's bottom edge, even if the mouse is
-        // currently on another display. With no saved position, use the screen
-        // under the pointer so she appears wherever the user is working.
+        // Find the screen that contains the saved horizontal position. With no
+        // saved position, use the screen under the pointer so she appears
+        // wherever the user is working.
         var targetScreen = mouseScreen ?? mainScreen
         if let savedX = savedX {
             let centerX = CGFloat(savedX) + PetConfig.windowWidth / 2
@@ -174,16 +307,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         }
 
+        activeScreen = targetScreen
         let visible = targetScreen.visibleFrame
-        let defaultX = visible.maxX - PetConfig.windowWidth - 28
-        var x = CGFloat(savedX ?? Double(defaultX))
-        let minX = visible.minX - PetConfig.edgeSlack
-        let maxX = visible.maxX - PetConfig.windowWidth + PetConfig.edgeSlack
-        if savedX == nil || x < minX || x > maxX {
-            x = defaultX
+        let bounds = globalBounds(in: visible)
+        var point = bottomRightPoint(in: visible)
+        if let savedX = savedX, let savedY = savedY {
+            let restored = globalPoint(
+                NSPoint(x: CGFloat(savedX), y: CGFloat(savedY))
+            )
+            if restored.x >= bounds.minX && restored.x <= bounds.maxX &&
+               restored.y >= bounds.minY && restored.y <= bounds.maxY {
+                point = restored
+            }
         }
-        let y = visible.minY - PetConfig.screenBottomOverlap
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        setPanelOrigin(globalOrigin(point))
+        UserDefaults.standard.set(2, forKey: "petLayoutVersion")
         hasPositioned = true
     }
 
@@ -213,7 +351,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let wander = makeMenuItem("自动散步", action: #selector(toggleWanderAction))
         wander.tag = 101
         menu.addItem(wander)
-        menu.addItem(makeMenuItem("回到屏幕中央", action: #selector(recenterAction)))
+        let roam = makeMenuItem("自由漫游", action: #selector(toggleFreeRoamAction))
+        roam.tag = 107
+        menu.addItem(roam)
+        let size = NSMenuItem(title: "宠物大小", action: nil, keyEquivalent: "")
+        size.submenu = makePetSizeMenu(track: true)
+        menu.addItem(size)
+        menu.addItem(makeMenuItem("回到屏幕右下角", action: #selector(bottomRightAction)))
         let hide = makeMenuItem("隐藏小鲸", action: #selector(toggleVisibilityAction), key: "h")
         hide.tag = 102
         menu.addItem(hide)
@@ -241,6 +385,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return item
     }
 
+    private static let petScalePresets: [(title: String, scale: CGFloat, tag: Int)] = [
+        ("小 80%", 0.8, 201),
+        ("标准 100%", 1.0, 202),
+        ("大 120%", 1.2, 203),
+        ("特大 150%", 1.5, 204)
+    ]
+
+    private func makePetSizeMenu(track: Bool) -> NSMenu {
+        let submenu = NSMenu()
+        var items: [NSMenuItem] = []
+        for preset in Self.petScalePresets {
+            let item = makeMenuItem(preset.title, action: #selector(changePetScaleAction(_:)))
+            item.tag = preset.tag
+            item.state = abs(petScale - preset.scale) < 0.01 ? .on : .off
+            submenu.addItem(item)
+            items.append(item)
+        }
+        if track {
+            sizeMenuItems = items
+        }
+        return submenu
+    }
+
+    @objc private func changePetScaleAction(_ sender: NSMenuItem) {
+        guard let preset = Self.petScalePresets.first(where: { $0.tag == sender.tag }) else { return }
+        applyPetScale(preset.scale)
+    }
+
+    private func applyPetScale(_ value: CGFloat) {
+        let clamped = min(max(value, 0.8), 1.5)
+        petScale = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: "petScale")
+        evaluate("window.PetAPI && window.PetAPI.setScale(\(clamped))")
+        clampToVisibleScreen()
+        updateMenuStates()
+    }
+
     private func loadPetPage() {
         guard let resourceURL = Bundle.main.resourceURL else {
             NSLog("ClaudePet: missing resource bundle")
@@ -261,6 +442,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         guard let menu = statusItem?.menu else { return }
         if let item = menu.item(withTag: 101) {
             item.state = autoWander ? .on : .off
+        }
+        if let item = menu.item(withTag: 107) {
+            item.state = freeRoam ? .on : .off
+        }
+        for item in sizeMenuItems {
+            guard let preset = Self.petScalePresets.first(where: { $0.tag == item.tag }) else { continue }
+            item.state = abs(petScale - preset.scale) < 0.01 ? .on : .off
         }
         if let item = menu.item(withTag: 102) {
             item.title = isHiddenByUser ? "显示小鲸" : "隐藏小鲸"
@@ -322,14 +510,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         evaluate("window.PetAPI && window.PetAPI.setWandering(\(autoWander ? "true" : "false"))")
     }
 
-    @objc private func recenterAction() {
+    @objc private func toggleFreeRoamAction() {
+        freeRoam.toggle()
+        UserDefaults.standard.set(freeRoam, forKey: "freeRoam")
+        updateMenuStates()
+        evaluate("window.PetAPI && window.PetAPI.setFreeRoam(\(freeRoam ? "true" : "false"))")
+    }
+
+    @objc private func bottomRightAction() {
+        NSLog("ClaudePet: 回到屏幕右下角")
         ensureVisible()
-        guard let screen = panel.screen ?? NSScreen.main else { return }
+        guard let screen = motionScreen else { return }
+        // Lock the coordinate space to the screen we are about to use. Without
+        // this a stale activeScreen could move the pet using another display's
+        // visible frame, which looks like the menu item did nothing.
+        activeScreen = screen
         let visible = screen.visibleFrame
-        let x = visible.midX - PetConfig.windowWidth / 2
-        let y = visible.minY - PetConfig.screenBottomOverlap
-        animateWindow(to: NSPoint(x: x, y: y))
-        velocity = 0
+        moveTarget = nil
+        let origin = globalOrigin(bottomRightPoint(in: visible))
+        setPanelOrigin(origin)
+        savePosition(at: origin)
+        reportPosition(force: true)
+        sendMetrics()
         evaluate("window.PetAPI && window.PetAPI.onRecenter()")
     }
 
@@ -339,6 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         } else {
             savePosition()
             isHiddenByUser = true
+            moveTarget = nil
             evaluate("window.PetAPI && window.PetAPI.setHidden(true)")
             panel.orderOut(nil)
             updateMenuStates()
@@ -547,6 +750,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let wander = makeMenuItem(autoWander ? "停止散步" : "开始散步",
                                   action: #selector(toggleWanderAction))
         menu.addItem(wander)
+        let roam = makeMenuItem("自由漫游", action: #selector(toggleFreeRoamAction))
+        roam.state = freeRoam ? .on : .off
+        menu.addItem(roam)
+        let size = NSMenuItem(title: "宠物大小", action: nil, keyEquivalent: "")
+        size.submenu = makePetSizeMenu(track: false)
+        menu.addItem(size)
+        menu.addItem(makeMenuItem("回到屏幕右下角", action: #selector(bottomRightAction)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem(isHiddenByUser ? "显示小鲸" : "隐藏小鲸",
                                   action: #selector(toggleVisibilityAction)))
@@ -576,69 +786,285 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         lastMoveTime = CACurrentMediaTime()
     }
 
+    /// Canonical space shared with the web layer: origin at the visible
+    /// frame's top-left, y grows downward, and the point is the window's
+    /// top-left corner. Windows uses the same convention via Electron bounds.
+    /// The pet is centred in the canvas, so the padding is derived from the
+    /// current scale; the canvas may extend off-screen to let the pet reach
+    /// every screen edge.
+    /// Canonical point placing the pet near the bottom-right corner of the
+    /// screen, with the same 28px inset used for the initial position.
+    private func bottomRightPoint(in visible: NSRect) -> CGPoint {
+        let petWidth = PetConfig.basePetWidth * petScale
+        let rect = globalRect(of: visible)
+        return CGPoint(
+            x: rect.minX + rect.width - 28 - (PetConfig.windowWidth + petWidth) / 2,
+            y: globalBounds(in: visible).maxY
+        )
+    }
+
+    private func canonicalBounds(in visible: NSRect) -> CGRect {
+        let petWidth = PetConfig.basePetWidth * petScale
+        let petHeight = PetConfig.basePetHeight * petScale
+        let padX = (PetConfig.windowWidth - petWidth) / 2
+        let padY = (PetConfig.windowHeight - petHeight) / 2
+        let minX = -padX
+        let maxX = visible.width - PetConfig.windowWidth + padX
+        // The window itself must stay on screen vertically; the web layer
+        // slides the pet up inside the canvas when it reaches the top.
+        let minY: CGFloat = 0
+        let maxY = visible.height - PetConfig.windowHeight + padY + PetConfig.petBottomOverlap
+        return CGRect(x: minX,
+                      y: minY,
+                      width: max(0, maxX - minX),
+                      height: max(0, maxY - minY))
+    }
+
+    private func canonicalPoint(_ origin: NSPoint, in visible: NSRect) -> CGPoint {
+        CGPoint(x: origin.x - visible.minX,
+                y: visible.maxY - origin.y - PetConfig.windowHeight)
+    }
+
+    private func canonicalOrigin(_ point: CGPoint, in visible: NSRect) -> NSPoint {
+        NSPoint(x: visible.minX + point.x,
+                y: visible.maxY - point.y - PetConfig.windowHeight)
+    }
+
+    // MARK: Global coordinate space
+    //
+    // Canonical space above is screen-local: the same window origin maps to a
+    // different point on each display. That is why the pet shook at a display
+    // boundary — switching `activeScreen` changed the coordinate basis of the
+    // position reported to the web layer even though the window never moved.
+    // Global space is the union of all screens' visible frames, so a window
+    // origin has exactly one point everywhere. Only the web bridge, wandering
+    // clamping and dragging use it; the debug probes also use local space.
+
+    /// AppKit origin of the global space (union of all visible frames).
+    private var globalMinX: CGFloat {
+        NSScreen.screens.map { $0.visibleFrame.minX }.min() ?? 0
+    }
+    private var globalMaxY: CGFloat {
+        NSScreen.screens.map { $0.visibleFrame.maxY }.max() ?? 0
+    }
+
+    /// A screen's visible frame in global space (y grows downward).
+    private func globalRect(of visible: NSRect) -> CGRect {
+        CGRect(x: visible.minX - globalMinX,
+               y: globalMaxY - visible.maxY,
+               width: visible.width,
+               height: visible.height)
+    }
+
+    /// Window origin (AppKit, bottom-left) -> global point (top-left, y down).
+    private func globalPoint(_ origin: NSPoint) -> CGPoint {
+        CGPoint(x: origin.x - globalMinX,
+                y: globalMaxY - origin.y - PetConfig.windowHeight)
+    }
+
+    /// Global point -> window origin. Inverse of `globalPoint`.
+    private func globalOrigin(_ point: CGPoint) -> NSPoint {
+        NSPoint(x: globalMinX + point.x,
+                y: globalMaxY - point.y - PetConfig.windowHeight)
+    }
+
+    /// Allowed window-origin range for one screen, expressed in global space.
+    private func globalBounds(in visible: NSRect) -> CGRect {
+        let rect = globalRect(of: visible)
+        let petWidth = PetConfig.basePetWidth * petScale
+        let petHeight = PetConfig.basePetHeight * petScale
+        let padX = (PetConfig.windowWidth - petWidth) / 2
+        let padY = (PetConfig.windowHeight - petHeight) / 2
+        let minX = rect.minX - padX
+        let maxX = rect.maxX - PetConfig.windowWidth + padX
+        let minY = rect.minY
+        let maxY = rect.maxY - PetConfig.windowHeight + padY + PetConfig.petBottomOverlap
+        return CGRect(x: minX, y: minY,
+                      width: max(0, maxX - minX),
+                      height: max(0, maxY - minY))
+    }
+
+    /// The canvas padding above the character, scaled with the pet.
+    private var petPadY: CGFloat {
+        max(0, (PetConfig.windowHeight - PetConfig.basePetHeight * petScale) / 2)
+    }
+
+    /// Visual top of the character for a window origin. For `y < pad` the web
+    /// layer lifts the character inside the canvas. Outside that band the
+    /// visual top and the window move at the same speed.
+    private func petVisualTop(_ y: CGFloat) -> CGFloat {
+        let pad = petPadY
+        return y + min(pad, max(0, y))
+    }
+
+    /// Inverse of `petVisualTop`, used while dragging so the character tracks
+    /// the pointer even when the window has reached the top of the screen.
+    private func windowY(forPetTop top: CGFloat) -> CGFloat {
+        let pad = petPadY
+        return top < 0 ? top : top <= pad * 2 ? top / 2 : top - pad
+    }
+
+    /// While dragging across displays the canvas may leave the current
+    /// screen entirely, so horizontal clamping uses the union of all screens.
+    /// Absolute window-origin limits across all displays. These are global
+    /// screen coordinates; do not apply them to canonical (screen-relative)
+    /// points.
+    private var globalDragXBounds: (min: CGFloat, max: CGFloat) {
+        let padX = max(0, (PetConfig.windowWidth - PetConfig.basePetWidth * petScale) / 2)
+        let minX = NSScreen.screens.map { $0.visibleFrame.minX }.min() ?? 0
+        let maxX = NSScreen.screens.map { $0.visibleFrame.maxX }.max() ?? 0
+        return (minX - padX, maxX - PetConfig.windowWidth + padX)
+    }
+
+    /// AppKit snaps window origins to whole points. Rounding here avoids
+    /// writing the same fractional origin on every movement tick, which made
+    /// the pet shimmer when its target sat on the screen edge.
+    private func setPanelOrigin(_ origin: NSPoint, source: StaticString = #function) {
+        let rounded = NSPoint(x: round(origin.x), y: round(origin.y))
+        if dragging { panel.dragDesiredOrigin = rounded }
+        if panel.frame.origin != rounded {
+            if traceDrag && dragging {
+                dragTraceSequence += 1
+                dragTraceRequest = rounded
+                NSLog("ClaudePet dragTrace SET source=\(source) sequence=\(dragTraceSequence) from=\(panel.frame.origin) requested=\(rounded)")
+            }
+            panel.setFrameOrigin(rounded)
+        }
+    }
+
+    private func screen(containingOrNearest point: NSPoint) -> NSScreen? {
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+            return screen
+        }
+        return NSScreen.screens.min { lhs, rhs in
+            screenDistance(lhs.frame, point) < screenDistance(rhs.frame, point)
+        }
+    }
+
+    private func screenDistance(_ rect: NSRect, _ point: NSPoint) -> CGFloat {
+        let dx = max(max(rect.minX - point.x, 0), point.x - rect.maxX)
+        let dy = max(max(rect.minY - point.y, 0), point.y - rect.maxY)
+        return hypot(dx, dy)
+    }
+
     private func tickMovement() {
         let now = CACurrentMediaTime()
         let dt = min(now - lastMoveTime, 0.08)
         lastMoveTime = now
-        guard !dragging, !isHiddenByUser, abs(velocity) > 0.5 else { return }
-        guard let screen = panel.screen ?? NSScreen.main else { return }
+        guard !dragging, !isHiddenByUser, let target = moveTarget else { return }
+        guard let screen = motionScreen else { return }
         let visible = screen.visibleFrame
-        let frame = panel.frame
-        var x = frame.origin.x + velocity * CGFloat(dt)
+        let bounds = globalBounds(in: visible)
+        let clamped = CGPoint(x: min(max(target.x, bounds.minX), bounds.maxX),
+                              y: min(max(target.y, bounds.minY), bounds.maxY))
+        let destination = globalOrigin(clamped)
+        let current = panel.frame.origin
+        let dx = destination.x - current.x
+        let dy = destination.y - current.y
+        let distance = hypot(dx, dy)
+        let step = max(1, moveSpeed) * CGFloat(dt)
 
-        let leftLimit = visible.minX - PetConfig.edgeSlack
-        let rightLimit = visible.maxX - PetConfig.windowWidth + PetConfig.edgeSlack
-
-        if x <= leftLimit {
-            x = leftLimit
-            velocity = abs(velocity)
-            bounce()
-        } else if x >= rightLimit {
-            x = rightLimit
-            velocity = -abs(velocity)
-            bounce()
+        if distance <= max(1.5, step) {
+            setPanelOrigin(destination)
+            moveTarget = nil
+            reportPosition(force: true)
+            evaluate("window.PetAPI && window.PetAPI.onArrived()")
+        } else {
+            let factor = step / distance
+            setPanelOrigin(NSPoint(x: current.x + dx * factor,
+                                   y: current.y + dy * factor))
+            // The bubble and the lift state are driven by onPosition. During
+            // movement report every frame so the speech box never lingers in
+            // the old spot near an edge.
+            reportPosition(force: true)
         }
 
-        panel.setFrameOrigin(NSPoint(x: x, y: frame.origin.y))
         if smokeTest {
             smokeMotionSeen = true
-            smokeMaxTravel = max(smokeMaxTravel, abs(x - smokeStartX))
+            smokeMaxTravel = max(smokeMaxTravel, abs(panel.frame.origin.x - smokeStartX))
+            smokeMaxTravelY = max(smokeMaxTravelY, abs(panel.frame.origin.y - smokeStartY))
         }
-    }
-
-    private func bounce() {
-        let now = CACurrentMediaTime()
-        guard now - lastBounceTime > 0.35 else { return }
-        lastBounceTime = now
-        evaluate("window.PetAPI && window.PetAPI.onBounce()")
     }
 
     private func animateWindow(to origin: NSPoint) {
-        NSAnimationContext.runAnimationGroup { context in
+        if traceDrag {
+            NSLog("ClaudePet dragTrace ANIMATE from=\(panel.frame.origin) target=\(origin) dragging=\(dragging)")
+        }
+        NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.55
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrameOrigin(origin)
-        }
-        savePosition(at: origin)
+        }, completionHandler: { [weak self] in
+            guard let self = self, !self.dragging else { return }
+            self.savePosition(at: origin)
+            self.reportPosition(force: true)
+        })
     }
 
     private func clampToVisibleScreen() {
-        guard hasPositioned, let screen = panel.screen ?? NSScreen.main else { return }
+        guard hasPositioned, let screen = motionScreen else { return }
         let visible = screen.visibleFrame
-        let frame = panel.frame
-        var x = frame.origin.x
-        let y = visible.minY - PetConfig.screenBottomOverlap
-        x = min(max(x, visible.minX - PetConfig.edgeSlack),
-                visible.maxX - PetConfig.windowWidth + PetConfig.edgeSlack)
-        if x != frame.origin.x || y != frame.origin.y {
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
-        }
+        let bounds = globalBounds(in: visible)
+        var point = globalPoint(panel.frame.origin)
+        point.x = min(max(point.x, bounds.minX), bounds.maxX)
+        point.y = min(max(point.y, bounds.minY), bounds.maxY)
+        moveTarget = nil
+        setPanelOrigin(globalOrigin(point))
+        sendMetrics()
+        reportPosition(force: true)
     }
 
     private func savePosition(at origin: NSPoint? = nil) {
         guard let point = origin ?? panel?.frame.origin else { return }
         UserDefaults.standard.set(Double(point.x), forKey: "petX")
         UserDefaults.standard.set(Double(point.y), forKey: "petY")
+    }
+
+    // MARK: Pet position bridge
+
+    private func sendMetrics() {
+        guard pageReady, let screen = motionScreen else { return }
+        let visible = screen.visibleFrame
+        let bounds = globalBounds(in: visible)
+        let rect = globalRect(of: visible)
+        // All values are in global space. `screenRect` locates the current
+        // screen within that space so the web layer can still size the
+        // keep-out and bubble against the display the pet is actually on.
+        let payload: [String: Any] = [
+            "screen": ["w": Double(visible.width), "h": Double(visible.height)],
+            "screenRects": NSScreen.screens.map { screen in
+                let area = globalRect(of: screen.visibleFrame)
+                return ["x": Double(area.minX), "y": Double(area.minY),
+                        "w": Double(area.width), "h": Double(area.height)]
+            },
+            "screenRect": [
+                "x": Double(rect.minX), "y": Double(rect.minY),
+                "w": Double(rect.width), "h": Double(rect.height)
+            ],
+            "bounds": [
+                "minX": Double(bounds.minX),
+                "minY": Double(bounds.minY),
+                "maxX": Double(bounds.maxX),
+                "maxY": Double(bounds.maxY)
+            ],
+            "groundY": Double(bounds.maxY)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let point = globalPoint(panel.frame.origin)
+        evaluate("window.PetAPI && window.PetAPI.setMetrics(\(json), \(point.x), \(point.y))")
+    }
+
+    private func reportPosition(force: Bool = false) {
+        guard pageReady else { return }
+        let now = CACurrentMediaTime()
+        if !force && now - lastPosReport < 0.15 { return }
+        lastPosReport = now
+        // Global point has a single value for a given window origin, so this
+        // no longer depends on which screen `motionScreen` currently resolves
+        // to. Crossing a display boundary cannot change the reported position.
+        let point = globalPoint(panel.frame.origin)
+        evaluate("window.PetAPI && window.PetAPI.onPosition(\(point.x), \(point.y))")
     }
 
     // MARK: Click-through hit testing
@@ -655,6 +1081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             panel?.ignoresMouseEvents = false
             return
         }
+        refreshHitRect()
         let point = NSEvent.mouseLocation
         let inside = hitRect.width > 1 && hitRect.height > 1 &&
                      hitRect.insetBy(dx: -8, dy: -8).contains(point)
@@ -666,12 +1093,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func updateHitRect(from body: [String: Any]) {
         guard let x = number(body["x"]), let y = number(body["y"]),
               let w = number(body["w"]), let h = number(body["h"]) else { return }
+        // Web coordinates start at the top-left; AppKit window coordinates
+        // start at the bottom-left. Keep the rect window-local so it follows
+        // the window while it moves.
+        hitboxLocal = NSRect(x: x,
+                             y: PetConfig.windowHeight - y - h,
+                             width: w, height: h)
+        refreshHitRect()
+    }
+
+    private func refreshHitRect() {
+        guard panel != nil else { return }
         let frame = panel.frame
-        // Web coordinates start at the top-left; AppKit screen coordinates start
-        // at the bottom-left.
-        hitRect = NSRect(x: frame.minX + x,
-                         y: frame.minY + PetConfig.windowHeight - y - h,
-                         width: w, height: h)
+        hitRect = NSRect(x: frame.minX + hitboxLocal.minX,
+                         y: frame.minY + hitboxLocal.minY,
+                         width: hitboxLocal.width,
+                         height: hitboxLocal.height)
     }
 
     private func number(_ value: Any?) -> CGFloat? {
@@ -700,39 +1137,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "ready":
             pageReady = true
             smokeStartX = panel.frame.origin.x
+            smokeStartY = panel.frame.origin.y
+            evaluate("window.PetAPI && window.PetAPI.setScale(\(petScale))")
+            sendMetrics()
+            reportPosition(force: true)
             evaluate("window.PetAPI && window.PetAPI.setWandering(\(autoWander ? "true" : "false"))")
             evaluate("window.PetAPI && window.PetAPI.setSound(\(soundOn ? "true" : "false"))")
             evaluate("window.PetAPI && window.PetAPI.setLifeReminders(\(lifeReminders ? "true" : "false"))")
+            evaluate("window.PetAPI && window.PetAPI.setFreeRoam(\(freeRoam ? "true" : "false"))")
             if snapshotMode { runSnapshots() }
 
-        case "setMotion":
-            velocity = CGFloat(number(body["vx"]) ?? 0)
+        case "moveTo":
+            guard let x = number(body["x"]), let y = number(body["y"]) else { break }
+            guard let screen = motionScreen else { break }
+            // Web targets are global points; clamp against the current
+            // screen's global bounds before feeding the movement loop.
+            let bounds = globalBounds(in: screen.visibleFrame)
+            moveTarget = CGPoint(
+                x: min(max(x, bounds.minX), bounds.maxX),
+                y: min(max(y, bounds.minY), bounds.maxY)
+            )
+            moveSpeed = max(1, number(body["speed"]) ?? 48)
             lastMoveTime = CACurrentMediaTime()
+
+        case "stop":
+            moveTarget = nil
 
         case "hitbox":
             updateHitRect(from: body)
 
         case "dragStart":
+            usesSyntheticDrag = body["synthetic"] as? Bool == true
+            if usesSyntheticDrag {
+                guard let x = number(body["screenX"]), let y = number(body["screenY"]) else { break }
+                dragStartMouse = NSPoint(x: x, y: -y)
+            } else {
+                guard let start = panel.dragMouseDown else { break }
+                dragStartMouse = start
+            }
             ensureVisible()
             dragging = true
-            dragStartMouse = NSPoint(x: number(body["screenX"]) ?? 0,
-                                     y: number(body["screenY"]) ?? 0)
+            panel.dragDesiredOrigin = dragStartOrigin
+            panel.traceDragGeometry = traceDrag
+            moveTarget = nil
             dragStartOrigin = panel.frame.origin
-            velocity = 0
+            dragTraceRequest = dragStartOrigin
+            dragTraceSequence = 0
+            dragScreenTop = motionScreen.map { globalRect(of: $0.visibleFrame).minY } ?? 0
+            dragStartPetTop = dragScreenTop + petVisualTop(globalPoint(dragStartOrigin).y - dragScreenTop)
+            if traceDrag {
+                dragTraceScreen = screen(containingOrNearest: dragStartMouse)
+                NSLog("ClaudePet dragTrace START pointer=\(dragStartMouse) origin=\(dragStartOrigin) active=\(String(describing: activeScreen?.localizedName)) screenTop=\(dragScreenTop) petTop=\(dragStartPetTop) screens=\(NSScreen.screens.map { "\($0.localizedName):\($0.frame):\($0.visibleFrame)" })")
+                logLayout("dragStart")
+            }
             panel.ignoresMouseEvents = false
 
         case "dragMove":
-            guard dragging else { return }
-            let mouse = NSPoint(x: number(body["screenX"]) ?? 0,
-                                y: number(body["screenY"]) ?? 0)
-            let dx = mouse.x - dragStartMouse.x
-            let groundY = (panel.screen ?? NSScreen.main)?.visibleFrame.minY ?? 0
-            panel.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx,
-                                         y: groundY - PetConfig.screenBottomOverlap))
+            guard dragging else { break }
+            let pointer: NSPoint
+            if usesSyntheticDrag {
+                guard let x = number(body["screenX"]), let y = number(body["screenY"]) else { break }
+                pointer = NSPoint(x: x, y: -y)
+            } else {
+                guard let current = panel.dragPointer else { break }
+                pointer = current
+            }
+            let dx = pointer.x - dragStartMouse.x
+            let dy = dragStartMouse.y - pointer.y
+            let xLimits = globalDragXBounds
+            let x = min(max(dragStartOrigin.x + dx, xLimits.min), xLimits.max)
+            let petHeight = PetConfig.basePetHeight * petScale
+            let maxTop = globalMaxY - (NSScreen.screens.map { $0.visibleFrame.minY }.min() ?? 0)
+                - petHeight + PetConfig.petBottomOverlap
+            let petTop = min(max(dragStartPetTop + dy, 0), maxTop)
+            // Keep the same lift reference used by the web view until drop.
+            let y = dragScreenTop + windowY(forPetTop: petTop - dragScreenTop)
+            let before = panel.frame.origin
+            if traceDrag, let last = dragTraceRequest,
+               abs(before.x - last.x) > 1 || abs(before.y - last.y) > 1 {
+                NSLog("ClaudePet dragTrace UNREQUESTED before=\(before) lastRequest=\(last) sequence=\(dragTraceSequence) screen=\(String(describing: panel.screen?.localizedName))")
+            }
+            setPanelOrigin(globalOrigin(CGPoint(x: x - globalMinX, y: y)))
+            var crossedScreen = false
+            if traceDrag {
+                let cursor = NSEvent.mouseLocation
+                let pointerScreen = screen(containingOrNearest: pointer)
+                let petCenter = NSPoint(x: panel.frame.midX,
+                                        y: globalMaxY - petTop - petHeight / 2)
+                let petScreen = screen(containingOrNearest: petCenter)
+                NSLog("ClaudePet dragTrace MOVE pointer=\(pointer) cursor=\(cursor) delta=(\(dx),\(dy)) window=\(before)->\(panel.frame.origin) requested=(\(x),\(y)) petTop=\(petTop) pointerScreen=\(String(describing: pointerScreen?.localizedName)) petScreen=\(String(describing: petScreen?.localizedName)) active=\(String(describing: activeScreen?.localizedName))")
+                crossedScreen = petScreen !== dragTraceScreen
+                if crossedScreen { dragTraceScreen = petScreen }
+            }
+            reportPosition(force: true)
+            if crossedScreen { logLayout("dragCross") }
 
         case "dragEnd":
+            guard dragging else { break }
             dragging = false
+            panel.dragDesiredOrigin = nil
+            panel.traceDragGeometry = false
+            var point = globalPoint(panel.frame.origin)
+            let petTop = dragScreenTop + petVisualTop(point.y - dragScreenTop)
+            let center = NSPoint(x: panel.frame.midX,
+                                 y: globalMaxY - petTop - PetConfig.basePetHeight * petScale / 2)
+            if let destination = screen(containingOrNearest: center) {
+                let top = globalRect(of: destination.visibleFrame).minY
+                // Preserve the sprite position when the new lift reference takes over.
+                point.y = top + windowY(forPetTop: petTop - top)
+                setPanelOrigin(globalOrigin(point))
+                activeScreen = destination
+            }
             savePosition()
+            moveTarget = nil
+            sendMetrics()
+            if traceDrag {
+                NSLog("ClaudePet dragTrace END window=\(panel.frame.origin) destination=\(String(describing: activeScreen?.localizedName))")
+                logLayout("dragEnd")
+            }
             panel.ignoresMouseEvents = true
 
         case "sound":
@@ -799,7 +1321,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.clampToVisibleScreen()
+            guard let self = self else { return }
+            let center = NSPoint(x: self.panel.frame.minX + PetConfig.windowWidth / 2,
+                                 y: self.panel.frame.minY + PetConfig.windowHeight / 2)
+            self.activeScreen = self.screen(containingOrNearest: center)
+            self.clampToVisibleScreen()
         }
     }
 
@@ -807,11 +1333,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func runSmokeTest() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.evaluate("window.PetAPI && window.PetAPI.debugWalk()")
+            self?.evaluate("window.PetAPI && window.PetAPI.debugFloat()")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.4) { [weak self] in
             guard let self = self else { return }
-            NSLog("ClaudePet smoke: pageReady=\(self.pageReady) visible=\(self.panel.isVisible) hit=\(self.hitRect) sounds=\(self.sounds.count) moving=\(self.smokeMotionSeen) travel=\(Int(self.smokeMaxTravel))")
+            NSLog("ClaudePet smoke: pageReady=\(self.pageReady) visible=\(self.panel.isVisible) hit=\(self.hitRect) sounds=\(self.sounds.count) moving=\(self.smokeMotionSeen) travel=\(Int(self.smokeMaxTravel)) travelY=\(Int(self.smokeMaxTravelY))")
+            self.webView.evaluateJavaScript("window.PetAPI && window.PetAPI.debugState()") { result, _ in
+                NSLog("ClaudePet smoke state: \(String(describing: result))")
+            }
+            self.webView.evaluateJavaScript("window.PetAPI && window.PetAPI.debugSafeTargetTest()") { result, _ in
+                NSLog("ClaudePet smoke safeTargets: \(String(describing: result))")
+            }
             // Fake a 19:00 Shanghai timestamp so the time-aware reminder path runs
             // without waiting for the real clock. 2030 keeps it away from today's key.
             self.evaluate("try { localStorage.clear(); } catch (e) {}; window.PetAPI && window.PetAPI.checkLifeSchedule(new Date('2030-01-01T19:00:00+08:00'))")
@@ -830,26 +1362,353 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             self.evaluate("window.PetAPI && window.PetAPI.feed()")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7.6) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.8) { [weak self] in
             guard let self = self else { return }
-            self.webView.evaluateJavaScript("document.getElementById('petWrap').className") { result, _ in
+            self.webView.evaluateJavaScript("document.getElementById('petWrap').className + ' | ' + (window.PetAPI && window.PetAPI.debugState())") { result, _ in
                 NSLog("ClaudePet smoke eat class: \(String(describing: result))")
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10.2) { [weak self] in
-            self?.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'addChatQuota', amount:2})")
+            self?.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'addChatQuota', amount:2}); 0")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10.6) { [weak self] in
             guard let self = self else { return }
-            self.webView.evaluateJavaScript("document.getElementById('bubbleText').textContent || ''") { result, _ in
+            self.webView.evaluateJavaScript("(document.getElementById('bubbleText').textContent || '') + ' | ' + (window.PetAPI && window.PetAPI.debugState())") { result, _ in
                 NSLog("ClaudePet smoke quota=\(self.chatQuota) bubble=\(String(describing: result))")
                 NSApp.terminate(nil)
             }
         }
     }
 
-    // MARK: Snapshot mode (used for automated visual review)
+    // MARK: Drop test (simulates dragging the pet into the keep-out area)
 
+    private func runDropTest() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard let self = self, let screen = self.motionScreen else { return }
+            let visible = screen.visibleFrame
+            let center = CGPoint(x: (visible.width - PetConfig.windowWidth) / 2,
+                                 y: visible.height / 2)
+            self.moveTarget = nil
+            self.setPanelOrigin(self.canonicalOrigin(center, in: visible))
+            self.reportPosition(force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self.evaluate("window.PetAPI && window.PetAPI.debugDrop()")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+                self.webView.evaluateJavaScript("window.PetAPI && window.PetAPI.debugState()") { result, _ in
+                    NSLog("ClaudePet drop test: \(String(describing: result))")
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    // MARK: Drag direction test (simulates a downward pointer drag)
+
+    private func runDragTest() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard let self = self, let screen = self.motionScreen else { return }
+            let visible = screen.visibleFrame
+            let bounds = self.canonicalBounds(in: visible)
+            let center = CGPoint(x: (bounds.minX + bounds.maxX) / 2,
+                                 y: (bounds.minY + bounds.maxY) / 2)
+            self.moveTarget = nil
+            self.setPanelOrigin(self.canonicalOrigin(center, in: visible))
+            let before = self.panel.frame.origin
+            self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: 1000, screenY: 500}); 0")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: 1000, screenY: 600}); 0")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    let after = self.panel.frame.origin
+                    NSLog("ClaudePet drag test: deltaY=\(after.y - before.y) deltaX=\(after.x - before.x) beforeY=\(before.y) afterY=\(after.y)")
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: 1000, screenY: -600}); 0")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                        self.logLayout("dragTop")
+                        self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                        self.after(0.3) { NSApp.terminate(nil) }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Edge probe (frame sampling while moving/dragging at an edge)
+
+    private func runEdgeProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let screen = self.motionScreen else { return }
+            let visible = screen.visibleFrame
+            let bounds = self.canonicalBounds(in: visible)
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            self.after(0.3) {
+                self.moveTarget = CGPoint(x: bounds.minX, y: bounds.maxY)
+                self.moveSpeed = 1200
+            }
+            var samples: [CGFloat] = []
+            var ticks = 0
+            let probe = Timer(timeInterval: 1.0 / 60.0, repeats: true) { timer in
+                samples.append(self.panel.frame.origin.x)
+                ticks += 1
+                if ticks >= 240 {
+                    timer.invalidate()
+                    let min = samples.min() ?? 0
+                    let max = samples.max() ?? 0
+                    let tail = samples.suffix(30)
+                    let tailMin = tail.min() ?? 0
+                    let tailMax = tail.max() ?? 0
+                    NSLog("ClaudePet edge probe: visible.minX=\(visible.minX) bounds.minX=\(bounds.minX) targetX=\(visible.minX + bounds.minX) min=\(min) max=\(max) tailRange=\(tailMax - tailMin) tailFirst=\(tail.first ?? 0) tailLast=\(tail.last ?? 0)")
+                    NSApp.terminate(nil)
+                }
+            }
+            RunLoop.main.add(probe, forMode: .common)
+        }
+    }
+
+    // MARK: Top-edge drag probe: a 80px pointer drag should move the visible
+    // character by 80px even while the window is lifted inside the canvas.
+
+    private func runTopDragProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let screen = self.motionScreen else { return }
+            let visible = screen.visibleFrame
+            let bounds = self.canonicalBounds(in: visible)
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            let startY = min(max(self.petPadY, bounds.minY), bounds.maxY)
+            let expectedTop = self.petVisualTop(startY) - 80
+            self.after(0.3) {
+                self.moveTarget = nil
+                self.setPanelOrigin(self.canonicalOrigin(
+                    CGPoint(x: (bounds.minX + bounds.maxX) / 2, y: startY),
+                    in: visible))
+                self.reportPosition(force: true)
+                self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: 1000, screenY: 500}); 0")
+                self.after(0.2) {
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: 1000, screenY: 420}); 0")
+                    self.after(0.3) {
+                        let windowY = self.canonicalPoint(self.panel.frame.origin, in: visible).y
+                        NSLog("ClaudePet topDrag probe: expectedPetTop=\(expectedTop) windowY=\(windowY)")
+                        self.logLayout("topDrag")
+                        self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                        self.after(0.3) { NSApp.terminate(nil) }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Cross-display drag probe
+
+    private func runCrossDragProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let left = NSScreen.screens.min(by: { $0.frame.minX < $1.frame.minX }),
+                  let right = NSScreen.screens.max(by: { $0.frame.minX < $1.frame.minX }) else { return }
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            self.after(0.3) {
+                self.activeScreen = left
+                let visible = left.visibleFrame
+                let bounds = self.canonicalBounds(in: visible)
+                self.moveTarget = nil
+                self.setPanelOrigin(self.canonicalOrigin(
+                    CGPoint(x: bounds.maxX - 260, y: visible.height * 0.35),
+                    in: visible))
+                self.sendMetrics()
+                self.reportPosition(force: true)
+                let center = NSPoint(x: self.panel.frame.minX + PetConfig.windowWidth / 2,
+                                     y: self.panel.frame.minY + PetConfig.windowHeight / 2)
+                let startJS = NSPoint(x: center.x, y: center.y)
+                let endJS = NSPoint(x: startJS.x + 520, y: startJS.y)
+                NSLog("ClaudePet crossDrag probe: left.minX=\(left.frame.minX) right.minX=\(right.frame.minX)")
+                self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: \(startJS.x), screenY: \(startJS.y)}); 0")
+                self.after(0.2) {
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: \(endJS.x), screenY: \(endJS.y)}); 0")
+                    self.after(0.4) {
+                        NSLog("ClaudePet crossDrag before drop: windowX=\(self.panel.frame.origin.x) activeWidth=\(self.activeScreen?.visibleFrame.width ?? 0)")
+                        self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                        self.after(0.2) {
+                            NSLog("ClaudePet crossDrag after drop: windowX=\(self.panel.frame.origin.x) activeWidth=\(self.activeScreen?.visibleFrame.width ?? 0)")
+                            self.logLayout("crossDrag")
+                            self.after(0.3) { NSApp.terminate(nil) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Rightmost drag limit probe
+
+    private func runRightLimitProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let right = NSScreen.screens.max(by: { $0.frame.minX < $1.frame.minX }) else { return }
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            self.after(0.3) {
+                self.activeScreen = right
+                let visible = right.visibleFrame
+                let bounds = self.canonicalBounds(in: visible)
+                self.moveTarget = nil
+                self.setPanelOrigin(self.canonicalOrigin(
+                    CGPoint(x: bounds.maxX, y: visible.height * 0.4), in: visible))
+                self.sendMetrics()
+                self.reportPosition(force: true)
+                let center = NSPoint(x: self.panel.frame.minX + PetConfig.windowWidth / 2,
+                                     y: self.panel.frame.minY + PetConfig.windowHeight / 2)
+                let startJS = NSPoint(x: center.x, y: center.y)
+                let endJS = NSPoint(x: startJS.x + 900, y: startJS.y)
+                let padX = (PetConfig.windowWidth - PetConfig.basePetWidth * self.petScale) / 2
+                let limit = visible.maxX - PetConfig.windowWidth + padX
+                self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: \(startJS.x), screenY: \(startJS.y)}); 0")
+                self.after(0.2) {
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: \(endJS.x), screenY: \(endJS.y)}); 0")
+                    self.after(0.3) {
+                        NSLog("ClaudePet rightLimit probe: windowX=\(self.panel.frame.origin.x) limit=\(limit) petRight=\(self.panel.frame.origin.x + PetConfig.windowWidth - padX) screenMaxX=\(visible.maxX)")
+                        self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                        self.after(0.3) { NSApp.terminate(nil) }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Leftmost display, upper-middle bubble probe
+
+    private func runMultiScreenProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let screen = NSScreen.screens.min(by: { $0.frame.minX < $1.frame.minX }) else { return }
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            self.after(0.3) {
+                self.activeScreen = screen
+                let visible = screen.visibleFrame
+                let bounds = self.canonicalBounds(in: visible)
+                let x = bounds.minX + 220
+                let y = visible.height * 0.34
+                self.moveTarget = nil
+                self.setPanelOrigin(self.canonicalOrigin(CGPoint(x: x, y: y), in: visible))
+                self.sendMetrics()
+                self.reportPosition(force: true)
+                self.evaluate("window.PetAPI && window.PetAPI.say('测试气泡位置')")
+                self.after(0.4) {
+                    self.logLayout("leftScreenUpper")
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: 1000, screenY: 500}); 0")
+                    self.after(0.15) {
+                        self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: 1040, screenY: 460}); 0")
+                        self.after(0.35) {
+                            self.logLayout("leftScreenUpperDrag")
+                            self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                            self.after(0.3) { NSApp.terminate(nil) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Left-edge drag probe: dragging far past the edge must clamp on the
+    // display where the drag started instead of jumping to a neighbouring one.
+
+    private func runLeftDragProbe() {
+        after(2.2) { [weak self] in
+            guard let self = self,
+                  let screen = self.motionScreen else { return }
+            let visible = screen.visibleFrame
+            let bounds = self.canonicalBounds(in: visible)
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            self.after(0.3) {
+                let startX = bounds.minX + 300
+                self.moveTarget = nil
+                self.setPanelOrigin(self.canonicalOrigin(
+                    CGPoint(x: startX, y: bounds.maxY), in: visible))
+                self.reportPosition(force: true)
+                self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragStart', synthetic:true, screenX: 1000, screenY: 500}); 0")
+                self.after(0.2) {
+                    self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragMove', screenX: -2000, screenY: 500}); 0")
+                    var samples: [CGFloat] = []
+                    var ticks = 0
+                    let probe = Timer(timeInterval: 1.0 / 60.0, repeats: true) { timer in
+                        samples.append(self.panel.frame.origin.x)
+                        ticks += 1
+                        if ticks >= 60 {
+                            timer.invalidate()
+                            let unique = Set(samples.map { Int($0) })
+                            NSLog("ClaudePet leftDrag probe: visible.minX=\(visible.minX) expectedX=\(visible.minX + bounds.minX) range=\((samples.min() ?? 0)...(samples.max() ?? 0)) distinct=\(unique.sorted())")
+                            self.evaluate("window.webkit.messageHandlers.pet.postMessage({type:'dragEnd'}); 0")
+                            self.after(0.3) { NSApp.terminate(nil) }
+                        }
+                    }
+                    RunLoop.main.add(probe, forMode: .common)
+                }
+            }
+        }
+    }
+
+    // MARK: Edge + scale layout test
+
+    private enum DebugEdge { case left, top, right }
+
+    private func runLayoutTest() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak self] in
+            guard let self = self else { return }
+            self.applyPetScale(1.5)
+            self.after(0.7) {
+                self.logLayout("scale150")
+                self.debugPlaceToEdge(.left)
+                self.after(0.6) {
+                    self.logLayout("left")
+                    self.debugPlaceToEdge(.top)
+                    self.after(0.6) {
+                        self.logLayout("top")
+                        self.debugPlaceToEdge(.right)
+                        self.after(0.6) {
+                            self.logLayout("right")
+                            self.applyPetScale(1.0)
+                            self.after(0.6) {
+                                self.logLayout("scale100")
+                                self.after(0.3) { NSApp.terminate(nil) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func after(_ seconds: Double, _ block: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: block)
+    }
+
+    private func debugPlaceToEdge(_ edge: DebugEdge) {
+        guard let screen = motionScreen else { return }
+        let visible = screen.visibleFrame
+        let bounds = canonicalBounds(in: visible)
+        let x: CGFloat
+        let y: CGFloat
+        switch edge {
+        case .left:
+            x = bounds.minX
+            y = bounds.maxY
+        case .top:
+            x = (bounds.minX + bounds.maxX) / 2
+            y = bounds.minY
+        case .right:
+            x = bounds.maxX
+            y = bounds.maxY
+        }
+        moveTarget = nil
+        setPanelOrigin(canonicalOrigin(CGPoint(x: x, y: y), in: visible))
+        reportPosition(force: true)
+    }
+
+    private func logLayout(_ label: String) {
+        webView.evaluateJavaScript("window.PetAPI && window.PetAPI.debugState()") { result, _ in
+            NSLog("ClaudePet layout \(label): \(String(describing: result))")
+        }
+    }
+
+    // MARK: Snapshot mode (used for automated visual review)
     private func runSnapshots() {
         guard let dir = ProcessInfo.processInfo.environment["PET_SNAPSHOT_DIR"] else { return }
         let fm = FileManager.default

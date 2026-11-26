@@ -7,10 +7,19 @@ const {
 const fs = require('fs');
 const path = require('path');
 
-const PET_WIDTH = 340;
-const PET_HEIGHT = 240;
-const EDGE_SLACK = 20;
-const BOTTOM_OVERLAP = 8;
+const PET_WIDTH = 560;
+const PET_HEIGHT = 440;
+// CSS cm is defined as 96 px per inch; these are the unscaled pet sizes.
+const BASE_PET_WIDTH = 3.0 / 2.54 * 96.0;
+const BASE_PET_HEIGHT = 2.78 / 2.54 * 96.0;
+const PET_BOTTOM_OVERLAP = 6;
+const LAYOUT_VERSION = 2;
+const PET_SCALE_PRESETS = [
+  { label: '小 80%', value: 0.8 },
+  { label: '标准 100%', value: 1.0 },
+  { label: '大 120%', value: 1.2 },
+  { label: '特大 150%', value: 1.5 }
+];
 const APP_ID = 'com.xiaojing.desktop';
 
 const SYSTEM_PROMPT = [
@@ -32,10 +41,18 @@ let chatWindow = null;
 let tray = null;
 let pageReady = false;
 let hitbox = null;
-let velocity = 0;
+let moveTarget = null;
+let moveSpeed = 48;
+let lastMovementAt = Date.now();
+let lastPosReport = 0;
 let dragging = false;
 let dragStartScreen = { x: 0, y: 0 };
 let dragStartWindowX = 0;
+let dragStartPetTop = 0;
+// Display the pet currently belongs to. Positions are global now, so this
+// selects which screen supplies movement bounds, keep-out and bubble layout
+// rather than picking a coordinate basis.
+let activeDisplay = null;
 let isQuitting = false;
 let chatConfigRequested = false;
 let settings = {
@@ -43,7 +60,11 @@ let settings = {
   autoWander: true,
   soundOn: true,
   lifeReminders: true,
-  x: null
+  freeRoam: true,
+  petScale: 1,
+  layoutVersion: LAYOUT_VERSION,
+  x: null,
+  y: null
 };
 
 if (process.platform === 'win32') {
@@ -69,8 +90,12 @@ if (!gotLock) {
     createPetWindow();
     startCursorTracking();
     startMovementLoop();
+    registerScreenEvents();
     if (process.env.XIAOJING_DEBUG_SNAPSHOT_DIR) {
       scheduleDebugSnapshots(process.env.XIAOJING_DEBUG_SNAPSHOT_DIR);
+    }
+    if (process.env.XIAOJING_DEBUG_DROP) {
+      scheduleDropTest();
     }
 
     app.on('activate', () => showPet());
@@ -121,19 +146,30 @@ function writeJSON(file, value) {
 
 function loadSettings() {
   const saved = readJSON(settingsFile(), {});
+  // The canvas changed size; positions saved by older layouts are not
+  // meaningful anymore, so they are ignored once.
+  const hasLayout = saved.layoutVersion === LAYOUT_VERSION;
+  const scale = Number(saved.petScale);
   settings = {
     chatQuota: Number.isFinite(saved.chatQuota) ? Math.max(0, Math.floor(saved.chatQuota)) : 0,
     autoWander: saved.autoWander !== false,
     soundOn: saved.soundOn !== false,
     lifeReminders: saved.lifeReminders !== false,
-    x: Number.isFinite(saved.x) ? saved.x : null
+    freeRoam: saved.freeRoam !== false,
+    petScale: Number.isFinite(scale) ? Math.min(Math.max(scale, 0.8), 1.5) : 1,
+    layoutVersion: LAYOUT_VERSION,
+    x: hasLayout && Number.isFinite(saved.x) ? saved.x : null,
+    y: hasLayout && Number.isFinite(saved.y) ? saved.y : null
   };
 }
 
 function saveSettings() {
   try {
+    settings.layoutVersion = LAYOUT_VERSION;
     if (petWindow && !petWindow.isDestroyed()) {
-      settings.x = petWindow.getBounds().x;
+      const bounds = petWindow.getBounds();
+      settings.x = bounds.x;
+      settings.y = bounds.y;
     }
     writeJSON(settingsFile(), settings);
   } catch (error) {
@@ -229,6 +265,8 @@ function refreshQuotaUI() {
 // ---------------------------------------------------------------------------
 
 function workAreaForWindow() {
+  if (activeDisplay && !activeDisplay.id) activeDisplay = null;
+  if (activeDisplay) return activeDisplay.workArea;
   if (!petWindow || petWindow.isDestroyed()) {
     return screen.getPrimaryDisplay().workArea;
   }
@@ -237,33 +275,150 @@ function workAreaForWindow() {
     x: bounds.x + Math.floor(PET_WIDTH / 2),
     y: bounds.y + Math.floor(PET_HEIGHT / 2)
   });
+  activeDisplay = display;
   return display.workArea;
 }
 
-function bottomY(workArea) {
-  return workArea.y + workArea.height - PET_HEIGHT + BOTTOM_OVERLAP;
+// Canonical space shared with the web layer: the window's top-left corner
+// measured from the work-area origin, y growing downward. macOS uses the same
+// convention via its own conversion.
+function canonicalBounds(workArea) {
+  const petWidth = BASE_PET_WIDTH * settings.petScale;
+  const petHeight = BASE_PET_HEIGHT * settings.petScale;
+  const padX = (PET_WIDTH - petWidth) / 2;
+  const padY = (PET_HEIGHT - petHeight) / 2;
+  // The window may leave the screen horizontally so the pet can touch the
+  // left/right edges. Vertically it stays on screen; the web layer slides
+  // the pet up inside the canvas near the top.
+  return {
+    minX: -padX,
+    minY: 0,
+    maxX: workArea.width - PET_WIDTH + padX,
+    maxY: workArea.height - PET_HEIGHT + padY + PET_BOTTOM_OVERLAP
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Global coordinate space
+//
+// Canonical space above is display-local: one window origin maps to a
+// different point on each display, which made the pet shake at a display
+// boundary when `activeDisplay` flipped. Global space is the union of all
+// work areas, so a window origin always has one point. The web bridge,
+// wandering, clamping and dragging use it.
+// ---------------------------------------------------------------------------
+
+function globalOriginPoint() {
+  const displays = screen.getAllDisplays();
+  const minX = Math.min(...displays.map(d => d.workArea.x));
+  const minY = Math.min(...displays.map(d => d.workArea.y));
+  return { minX, minY };
+}
+
+// A display's work area expressed in global space (y grows downward).
+function globalRect(area) {
+  const origin = globalOriginPoint();
+  return {
+    x: area.x - origin.minX,
+    y: area.y - origin.minY,
+    w: area.width,
+    h: area.height
+  };
+}
+
+// Absolute window origin -> global point (top-left, y down).
+function globalPoint(bounds) {
+  const origin = globalOriginPoint();
+  return {
+    x: bounds.x - origin.minX,
+    y: bounds.y - origin.minY
+  };
+}
+
+// Global point -> absolute window origin. Inverse of `globalPoint`.
+function globalOrigin(point) {
+  const origin = globalOriginPoint();
+  return {
+    x: origin.minX + point.x,
+    y: origin.minY + point.y
+  };
+}
+
+// Allowed window-origin range for one display, in global space.
+function globalBounds(area) {
+  const rect = globalRect(area);
+  const bounds = canonicalBounds(area);
+  return {
+    minX: rect.x + bounds.minX,
+    minY: rect.y + bounds.minY,
+    maxX: rect.x + bounds.maxX,
+    maxY: rect.y + bounds.maxY
+  };
+}
+
+function petPadY() {
+  return Math.max(0, (PET_HEIGHT - BASE_PET_HEIGHT * settings.petScale) / 2);
+}
+
+// Near the top the web layer lifts the pet inside the canvas, so the window
+// travels half as far as the pet. Keep both conversions here for dragging.
+function petVisualTop(y) {
+  const pad = petPadY();
+  return y + Math.min(pad, Math.max(0, y));
+}
+
+function windowYForPetTop(top) {
+  const pad = petPadY();
+  return top < 0 ? top : top <= pad * 2 ? top / 2 : top - pad;
+}
+
+function globalDragXBounds() {
+  const displays = screen.getAllDisplays();
+  const padX = Math.max(0, (PET_WIDTH - BASE_PET_WIDTH * settings.petScale) / 2);
+  const minX = Math.min(...displays.map(d => d.workArea.x));
+  const maxX = Math.max(...displays.map(d => d.workArea.x + d.workArea.width));
+  return { min: minX - padX, max: maxX - PET_WIDTH + padX };
+}
+
+function clampCanonical(point, bounds) {
+  return {
+    x: Math.min(Math.max(point.x, bounds.minX), bounds.maxX),
+    y: Math.min(Math.max(point.y, bounds.minY), bounds.maxY)
+  };
 }
 
 function preferredX(workArea) {
   if (Number.isFinite(settings.x)) return settings.x;
-  return workArea.x + workArea.width - PET_WIDTH - 24;
+  const petWidth = BASE_PET_WIDTH * settings.petScale;
+  return workArea.x + workArea.width - 28 - (PET_WIDTH + petWidth) / 2;
 }
 
 function createPetWindow() {
   const primary = screen.getPrimaryDisplay();
   let workArea = primary.workArea;
-  let x = preferredX(workArea);
+  const preferred = preferredX(workArea);
   const targetDisplay = screen.getDisplayNearestPoint({
-    x: x + Math.floor(PET_WIDTH / 2),
-    y: workArea.y + Math.floor(PET_HEIGHT / 2)
+    x: preferred + Math.floor(PET_WIDTH / 2),
+    y: workArea.y + Math.floor(workArea.height / 2)
   });
   workArea = targetDisplay.workArea;
-  x = Math.max(workArea.x - EDGE_SLACK,
-               Math.min(x, workArea.x + workArea.width - PET_WIDTH + EDGE_SLACK));
+  activeDisplay = targetDisplay;
+  const bounds = globalBounds(workArea);
+  const preferredGlobal = globalPoint({ x: preferred, y: workArea.y }).x;
+  const saved = {
+    x: Number.isFinite(settings.x)
+      ? globalPoint({ x: settings.x, y: Number.isFinite(settings.y) ? settings.y : workArea.y }).x
+      : preferredGlobal,
+    y: Number.isFinite(settings.y)
+      ? globalPoint({ x: Number.isFinite(settings.x) ? settings.x : workArea.x, y: settings.y }).y
+      : bounds.maxY
+  };
+  const start = clampCanonical(saved, bounds);
+  const startOrigin = globalOrigin(start);
 
   petWindow = new BrowserWindow({
-    x: Math.round(x),
-    y: bottomY(workArea),
+    x: Math.round(startOrigin.x),
+    y: Math.round(startOrigin.y),
     width: PET_WIDTH,
     height: PET_HEIGHT,
     frame: false,
@@ -309,6 +464,35 @@ function createPetWindow() {
   petWindow.loadFile(path.join(__dirname, 'runtime', 'web', 'index.html'));
 }
 
+function scheduleDropTest() {
+  setTimeout(() => {
+    if (!petWindow || petWindow.isDestroyed()) return;
+    const area = workAreaForWindow();
+    moveTarget = null;
+    petWindow.setBounds({
+      x: Math.round(area.x + (area.width - PET_WIDTH) / 2),
+      y: Math.round(area.y + area.height / 2),
+      width: PET_WIDTH,
+      height: PET_HEIGHT
+    });
+    reportPosition(true);
+    setTimeout(() => sendToPet('window.PetAPI && window.PetAPI.debugDrop()'), 250);
+    setTimeout(async () => {
+      try {
+        const state = await petWindow.webContents.executeJavaScript(
+          'window.PetAPI && window.PetAPI.debugState()'
+        );
+        console.log('DROP TEST', state);
+      } catch (error) {
+        console.error('Drop test failed', error);
+      } finally {
+        isQuitting = true;
+        app.quit();
+      }
+    }, 5000);
+  }, 3000);
+}
+
 function scheduleDebugSnapshots(directory) {
   setTimeout(async () => {
     try {
@@ -337,16 +521,23 @@ function showPet() {
     createPetWindow();
     return;
   }
-  if (!petWindow.isVisible()) {
+  const wasHidden = !petWindow.isVisible();
+  if (wasHidden) {
     petWindow.showInactive();
   }
   petWindow.setAlwaysOnTop(true, 'floating');
+  if (wasHidden) {
+    sendToPet('window.PetAPI && window.PetAPI.setHidden(false)');
+    sendToPet('window.PetAPI && window.PetAPI.onShown()');
+  }
   rebuildTrayMenu();
 }
 
 function hidePet() {
   if (petWindow && !petWindow.isDestroyed()) {
     saveSettings();
+    moveTarget = null;
+    sendToPet('window.PetAPI && window.PetAPI.setHidden(true)');
     petWindow.hide();
   }
   rebuildTrayMenu();
@@ -360,7 +551,7 @@ function sendToPet(js) {
 }
 
 // ---------------------------------------------------------------------------
-// Click-through hit testing and horizontal movement
+// Click-through hit testing and target-based movement
 // ---------------------------------------------------------------------------
 
 function startCursorTracking() {
@@ -386,48 +577,99 @@ function startCursorTracking() {
   }, 35);
 }
 
+function reportPosition(force) {
+  if (!petWindow || petWindow.isDestroyed() || !pageReady) return;
+  const now = Date.now();
+  if (!force && now - lastPosReport < 150) return;
+  lastPosReport = now;
+  // Global point has one value per window origin, independent of which
+  // display `activeDisplay` currently resolves to.
+  const point = globalPoint(petWindow.getBounds());
+  sendToPet(`window.PetAPI && window.PetAPI.onPosition(${point.x}, ${point.y})`);
+}
+
+function sendMetrics() {
+  if (!petWindow || petWindow.isDestroyed() || !pageReady) return;
+  const area = workAreaForWindow();
+  const limits = globalBounds(area);
+  const rect = globalRect(area);
+  const payload = {
+    screen: { w: area.width, h: area.height },
+    screenRect: rect,
+    screenRects: screen.getAllDisplays().map(display => globalRect(display.workArea)),
+    bounds: limits,
+    groundY: limits.maxY
+  };
+  const point = globalPoint(petWindow.getBounds());
+  sendToPet(`window.PetAPI && window.PetAPI.setMetrics(${JSON.stringify(payload)}, ${point.x}, ${point.y})`);
+}
+
 function startMovementLoop() {
-  let last = Date.now();
   setInterval(() => {
-    if (!petWindow || petWindow.isDestroyed() || dragging || !petWindow.isVisible()) {
-      last = Date.now();
-      return;
-    }
-    if (!Number.isFinite(velocity) || Math.abs(velocity) < 0.5) {
-      last = Date.now();
+    if (!petWindow || petWindow.isDestroyed() || dragging ||
+        !petWindow.isVisible() || !moveTarget) {
+      lastMovementAt = Date.now();
       return;
     }
     const now = Date.now();
-    const dt = Math.min((now - last) / 1000, 0.08);
-    last = now;
+    const dt = Math.min((now - lastMovementAt) / 1000, 0.08);
+    lastMovementAt = now;
 
-    const bounds = petWindow.getBounds();
-    const display = screen.getDisplayNearestPoint({
-      x: bounds.x + Math.floor(PET_WIDTH / 2),
-      y: bounds.y + Math.floor(PET_HEIGHT / 2)
-    });
-    const area = display.workArea;
-    const leftLimit = area.x - EDGE_SLACK;
-    const rightLimit = area.x + area.width - PET_WIDTH + EDGE_SLACK;
-    let x = bounds.x + velocity * dt;
+    const area = workAreaForWindow();
+    const limits = globalBounds(area);
+    const target = clampCanonical(moveTarget, limits);
+    const current = globalPoint(petWindow.getBounds());
+    const dx = target.x - current.x;
+    const dy = target.y - current.y;
+    const distance = Math.hypot(dx, dy);
+    const step = Math.max(1, moveSpeed) * dt;
+    const arrived = distance <= Math.max(1.5, step);
+    const next = arrived
+      ? target
+      : { x: current.x + (dx / distance) * step, y: current.y + (dy / distance) * step };
 
-    if (x <= leftLimit) {
-      x = leftLimit;
-      velocity = Math.abs(velocity);
-      sendToPet('window.PetAPI && window.PetAPI.onBounce()');
-    } else if (x >= rightLimit) {
-      x = rightLimit;
-      velocity = -Math.abs(velocity);
-      sendToPet('window.PetAPI && window.PetAPI.onBounce()');
-    }
-
+    const origin = globalOrigin(next);
     petWindow.setBounds({
-      x: Math.round(x),
-      y: bottomY(area),
+      x: Math.round(origin.x),
+      y: Math.round(origin.y),
       width: PET_WIDTH,
       height: PET_HEIGHT
     });
+    reportPosition(true);
+
+    if (arrived) {
+      moveTarget = null;
+      reportPosition(true);
+      sendToPet('window.PetAPI && window.PetAPI.onArrived()');
+    }
   }, 16);
+}
+
+function registerScreenEvents() {
+  const refresh = () => {
+    if (!petWindow || petWindow.isDestroyed()) return;
+    moveTarget = null;
+    const current = petWindow.getBounds();
+    activeDisplay = screen.getDisplayNearestPoint({
+      x: current.x + Math.floor(PET_WIDTH / 2),
+      y: current.y + Math.floor(PET_HEIGHT / 2)
+    });
+    const area = workAreaForWindow();
+    const limits = globalBounds(area);
+    const point = clampCanonical(globalPoint(petWindow.getBounds()), limits);
+    const origin = globalOrigin(point);
+    petWindow.setBounds({
+      x: Math.round(origin.x),
+      y: Math.round(origin.y),
+      width: PET_WIDTH,
+      height: PET_HEIGHT
+    });
+    sendMetrics();
+    reportPosition(true);
+  };
+  screen.on('display-metrics-changed', refresh);
+  screen.on('display-added', refresh);
+  screen.on('display-removed', refresh);
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +699,81 @@ function toggleAutoWander() {
   settings.autoWander = !settings.autoWander;
   saveSettings();
   sendToPet(`window.PetAPI && window.PetAPI.setWandering(${settings.autoWander})`);
+  rebuildTrayMenu();
+}
+
+function toggleFreeRoam() {
+  settings.freeRoam = !settings.freeRoam;
+  saveSettings();
+  sendToPet(`window.PetAPI && window.PetAPI.setFreeRoam(${settings.freeRoam})`);
+  rebuildTrayMenu();
+}
+
+// Canonical point that puts the pet near the bottom-right corner of the
+// current work area, with the same 28px inset used for the initial position.
+function bottomRightPoint(workArea) {
+  const petWidth = BASE_PET_WIDTH * settings.petScale;
+  const rect = globalRect(workArea);
+  return {
+    x: rect.x + rect.w - 28 - (PET_WIDTH + petWidth) / 2,
+    y: globalBounds(workArea).maxY
+  };
+}
+
+function returnToBottomRight() {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  moveTarget = null;
+  const bounds = petWindow.getBounds();
+  const display = screen.getDisplayNearestPoint({
+    x: bounds.x + Math.floor(PET_WIDTH / 2),
+    y: bounds.y + Math.floor(PET_HEIGHT / 2)
+  });
+  activeDisplay = display;
+  const area = display.workArea;
+  const point = bottomRightPoint(area);
+  const origin = globalOrigin(point);
+  petWindow.setBounds({
+    x: Math.round(origin.x),
+    y: Math.round(origin.y),
+    width: PET_WIDTH,
+    height: PET_HEIGHT
+  });
+  saveSettings();
+  reportPosition(true);
+  sendToPet('window.PetAPI && window.PetAPI.onRecenter()');
+}
+
+function clampPetWindow() {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  const area = workAreaForWindow();
+  const limits = globalBounds(area);
+  const point = clampCanonical(globalPoint(petWindow.getBounds()), limits);
+  const origin = globalOrigin(point);
+  petWindow.setBounds({
+    x: Math.round(origin.x),
+    y: Math.round(origin.y),
+    width: PET_WIDTH,
+    height: PET_HEIGHT
+  });
+}
+
+function petScaleSubmenu() {
+  return PET_SCALE_PRESETS.map((preset) => ({
+    label: preset.label,
+    type: 'radio',
+    checked: Math.abs(settings.petScale - preset.value) < 0.01,
+    click: () => setPetScale(preset.value)
+  }));
+}
+
+function setPetScale(value) {
+  const next = Math.min(Math.max(Number(value) || 1, 0.8), 1.5);
+  settings.petScale = next;
+  saveSettings();
+  sendToPet(`window.PetAPI && window.PetAPI.setScale(${next})`);
+  clampPetWindow();
+  sendMetrics();
+  reportPosition(true);
   rebuildTrayMenu();
 }
 
@@ -515,6 +832,9 @@ function rebuildTrayMenu() {
     { label: '配置 DeepSeek API…', click: () => openChatWindow(true) },
     { type: 'separator' },
     { label: '自动散步', type: 'checkbox', checked: settings.autoWander, click: toggleAutoWander },
+    { label: '自由漫游', type: 'checkbox', checked: settings.freeRoam, click: toggleFreeRoam },
+    { label: '宠物大小', submenu: petScaleSubmenu() },
+    { label: '回到屏幕右下角', click: returnToBottomRight },
     {
       label: petVisible ? '隐藏小鲸' : '显示小鲸',
       click: () => { if (petVisible) hidePet(); else showPet(); }
@@ -547,6 +867,14 @@ function showContextMenu() {
       label: settings.autoWander ? '停止散步' : '开始散步',
       click: toggleAutoWander
     },
+    {
+      label: '自由漫游',
+      type: 'checkbox',
+      checked: settings.freeRoam,
+      click: toggleFreeRoam
+    },
+    { label: '宠物大小', submenu: petScaleSubmenu() },
+    { label: '回到屏幕右下角', click: returnToBottomRight },
     {
       label: petVisible ? '隐藏小鲸' : '显示小鲸',
       click: () => { if (petVisible) hidePet(); else showPet(); }
@@ -657,9 +985,13 @@ function handlePetMessage(message) {
   switch (message.type) {
     case 'ready':
       pageReady = true;
+      sendToPet(`window.PetAPI && window.PetAPI.setScale(${settings.petScale})`);
+      sendMetrics();
+      reportPosition(true);
       sendToPet(`window.PetAPI && window.PetAPI.setWandering(${settings.autoWander})`);
       sendToPet(`window.PetAPI && window.PetAPI.setSound(${settings.soundOn})`);
       sendToPet(`window.PetAPI && window.PetAPI.setLifeReminders(${settings.lifeReminders})`);
+      sendToPet(`window.PetAPI && window.PetAPI.setFreeRoam(${settings.freeRoam})`);
       break;
 
     case 'hitbox': {
@@ -673,50 +1005,77 @@ function handlePetMessage(message) {
       break;
     }
 
-    case 'setMotion':
-      velocity = Number(message.vx) || 0;
-      break;
-
-    case 'dragStart':
-      dragging = true;
-      velocity = 0;
-      dragStartScreen = {
-        x: Number(message.screenX) || 0,
-        y: Number(message.screenY) || 0
-      };
-      dragStartWindowX = petWindow.getBounds().x;
-      petWindow.setIgnoreMouseEvents(false, { forward: true });
-      break;
-
-    case 'dragMove': {
-      if (!dragging || !petWindow) break;
-      const mouse = {
-        x: Number(message.screenX) || 0,
-        y: Number(message.screenY) || 0
-      };
-      const dx = mouse.x - dragStartScreen.x;
-      let x = dragStartWindowX + dx;
-      const display = screen.getDisplayNearestPoint({
-        x: Math.round(x + PET_WIDTH / 2),
-        y: petWindow.getBounds().y + Math.round(PET_HEIGHT / 2)
-      });
-      const area = display.workArea;
-      x = Math.max(area.x - EDGE_SLACK, Math.min(x, area.x + area.width - PET_WIDTH + EDGE_SLACK));
-      petWindow.setBounds({
-        x: Math.round(x),
-        y: bottomY(area),
-        width: PET_WIDTH,
-        height: PET_HEIGHT
-      });
+    case 'moveTo': {
+      const x = Number(message.x);
+      const y = Number(message.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) break;
+      moveTarget = { x, y };
+      moveSpeed = Math.max(1, Number(message.speed) || 48);
+      lastMovementAt = Date.now();
       break;
     }
 
-    case 'dragEnd':
+    case 'stop':
+      moveTarget = null;
+      break;
+
+    case 'dragStart': {
+      dragging = true;
+      moveTarget = null;
+      dragStartScreen = {
+        x: Number(message.screenX),
+        y: Number(message.screenY)
+      };
+      const current = petWindow.getBounds();
+      dragStartWindowX = current.x;
+      const area = workAreaForWindow();
+      dragStartPetTop = area.y + petVisualTop(current.y - area.y);
+      petWindow.setIgnoreMouseEvents(false, { forward: true });
+      break;
+    }
+
+    case 'dragMove': {
+      if (!dragging || !petWindow) break;
+      const dx = Number(message.screenX) - dragStartScreen.x;
+      const dy = Number(message.screenY) - dragStartScreen.y;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) break;
+      const limits = globalDragXBounds();
+      const x = Math.min(Math.max(dragStartWindowX + dx, limits.min), limits.max);
+      const petHeight = BASE_PET_HEIGHT * settings.petScale;
+      const areas = screen.getAllDisplays().map(display => display.workArea);
+      const minTop = Math.min(...areas.map(area => area.y));
+      const maxTop = Math.max(...areas.map(area => area.y + area.height)) - petHeight + PET_BOTTOM_OVERLAP;
+      const petTop = Math.min(Math.max(dragStartPetTop + dy, minTop), maxTop);
+      const display = screen.getDisplayNearestPoint({
+        x: Math.round(x + PET_WIDTH / 2),
+        y: Math.round(petTop + petHeight / 2)
+      });
+      const top = display.workArea.y;
+      const y = top + windowYForPetTop(petTop - top);
+      petWindow.setBounds({
+        x: Math.round(x),
+        y: Math.round(y),
+        width: PET_WIDTH,
+        height: PET_HEIGHT
+      });
+      if (activeDisplay?.id !== display.id) {
+        activeDisplay = display;
+        sendMetrics();
+      } else {
+        reportPosition(true);
+      }
+      break;
+    }
+
+    case 'dragEnd': {
       dragging = false;
-      settings.x = petWindow.getBounds().x;
+      moveTarget = null;
       saveSettings();
+      sendMetrics();
+      reportPosition(true);
       petWindow.setIgnoreMouseEvents(true, { forward: true });
       break;
+    }
 
     case 'sound':
       if (settings.soundOn && message.name && petWindow) {
