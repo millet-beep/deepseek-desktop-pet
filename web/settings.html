@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小鲸 · 设置</title>
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <div class="hero-glow" aria-hidden="true"></div>
+    <div class="hero-main">
+      <div class="hero-avatar-wrap">
+        <img id="heroAvatar" class="hero-avatar" src="assets/avatar.png" alt="">
+        <span id="avatarBadge" class="hero-badge">默认形象</span>
+      </div>
+      <div class="hero-copy">
+        <h1 id="heroName">小鲸</h1>
+        <p>桌面宠物 · 设置</p>
+      </div>
+    </div>
+    <button id="closeButton" class="ghost" type="button">完成</button>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="card-head">
+        <h2>快捷操作</h2>
+        <p id="quickDesc">不用回到桌面，也能叫小鲸出来。</p>
+      </div>
+      <div class="quick-grid">
+        <button class="quick" type="button" data-action="speak">
+          <span class="quick-icon">💬</span>
+          <span class="quick-label">说句话</span>
+          <span class="quick-desc">听一句随机台词</span>
+        </button>
+        <button class="quick" type="button" data-action="feed">
+          <span class="quick-icon">🍚</span>
+          <span class="quick-label">喂白米饭</span>
+          <span class="quick-desc">顺便赚 AI 对话额度</span>
+        </button>
+        <button class="quick" type="button" data-action="chat">
+          <span class="quick-icon">✨</span>
+          <span class="quick-label">AI 对话</span>
+          <span class="quick-desc" id="chatQuota">剩余 0 次</span>
+        </button>
+        <button class="quick" type="button" data-action="bottomRight">
+          <span class="quick-icon">🧭</span>
+          <span class="quick-label">回到右下角</span>
+          <span class="quick-desc">把她叫回屏幕边缘</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="rows">
+        <div class="row">
+          <span class="row-copy">
+            <span class="row-title">配置 DeepSeek API</span>
+            <span class="row-desc" id="apiStatus">尚未配置 API Key</span>
+          </span>
+          <span class="api-actions">
+            <button id="readLocalApi" class="secondary hidden" type="button">读取本机配置</button>
+            <button id="configureApi" class="secondary" type="button">配置 API Key</button>
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>行为与显示</h2>
+        <p>这些开关会立即生效。</p>
+      </div>
+      <div class="rows">
+        <label class="row switch-row" for="autoWander">
+          <span class="row-copy">
+            <span class="row-title">自动散步</span>
+            <span class="row-desc" id="autoWanderDesc">让小鲸自己在桌面上走走、浮游。</span>
+          </span>
+          <input id="autoWander" class="switch" type="checkbox">
+        </label>
+
+        <label class="row switch-row" for="freeRoam">
+          <span class="row-copy">
+            <span class="row-title">自由漫游</span>
+            <span class="row-desc">开启后可以浮到屏幕上方；关闭则只在地面散步。</span>
+          </span>
+          <input id="freeRoam" class="switch" type="checkbox">
+        </label>
+
+        <div class="row">
+          <span class="row-copy">
+            <span class="row-title">宠物大小</span>
+            <span class="row-desc">保持 3cm × 3cm 以内，窗口画布不会变化。</span>
+          </span>
+          <div id="scaleGroup" class="segmented" role="group" aria-label="宠物大小"></div>
+        </div>
+
+        <div class="row speed-row">
+          <span class="row-copy">
+            <span class="row-title">移动速度</span>
+            <span class="row-desc">散步、奔跑和浮游的速度倍率。</span>
+          </span>
+          <span class="speed-control">
+            <input id="moveSpeed" class="range" type="range" min="0.5" max="2" step="0.1" value="1">
+            <output id="moveSpeedValue" class="speed-value">1.0×</output>
+          </span>
+        </div>
+
+        <label class="row switch-row" for="soundOn">
+          <span class="row-copy">
+            <span class="row-title">音效</span>
+            <span class="row-desc">说话、吃饭和提醒的轻量提示音。</span>
+          </span>
+          <input id="soundOn" class="switch" type="checkbox">
+        </label>
+
+        <label class="row switch-row" for="visible">
+          <span class="row-copy">
+            <span class="row-title" id="visibleTitle">显示小鲸</span>
+            <span class="row-desc">关闭后仍会留在菜单栏，随时可以再叫出来。</span>
+          </span>
+          <input id="visible" class="switch" type="checkbox">
+        </label>
+
+        <label class="row switch-row" for="launchAtLogin">
+          <span class="row-copy">
+            <span class="row-title">开机自启</span>
+            <span class="row-desc" id="launchAtLoginDesc">登录系统后自动启动小鲸。</span>
+          </span>
+          <input id="launchAtLogin" class="switch" type="checkbox">
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 id="customizeTitle">定制小鲸</h2>
+        <p>名字和形象只保存在本机；默认的小鲸形象会一直保留。</p>
+      </div>
+      <div class="rows">
+        <div class="row name-row">
+          <span class="row-copy">
+            <span class="row-title">名字</span>
+            <span class="row-desc">显示在气泡、菜单和聊天窗口里。</span>
+          </span>
+          <input id="petName" class="text-input" type="text" maxlength="20" placeholder="小鲸" autocomplete="off">
+        </div>
+
+        <div class="row appearance-row">
+          <span class="row-copy">
+            <span class="row-title">形象</span>
+            <span class="row-desc" id="appearanceDesc">当前使用小鲸默认形象。</span>
+          </span>
+          <div class="appearance">
+            <div class="appearance-preview">
+              <img id="appearancePreview" src="assets/claude-chan-cutout.png" alt="">
+            </div>
+            <div class="appearance-actions">
+              <button id="pickAvatar" class="primary" type="button">上传图片</button>
+              <button id="resetAvatar" class="secondary" type="button">恢复默认小鲸</button>
+              <p class="appearance-hint">
+                推荐保留默认的小鲸形象；想让桌面更有个性时再上传。默认形象不会丢失，随时可以点「恢复默认小鲸」换回来。建议使用透明背景的 PNG。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <label class="row switch-row" for="lifeReminders">
+          <span class="row-copy">
+            <span class="row-title">生活提醒</span>
+            <span class="row-desc">按作息时间主动冒出来提醒你吃饭、下班和睡觉。</span>
+          </span>
+          <input id="lifeReminders" class="switch" type="checkbox">
+        </label>
+
+        <div id="lifeEditor" class="life-editor">
+          <div class="life-editor-head">
+            <span class="row-title">作息时间</span>
+            <span class="row-desc">按 Asia/Shanghai 时区计算，每天只提醒一次。</span>
+          </div>
+          <div class="time-grid">
+            <label class="time-field" for="lifeMorning">
+              <span>早安</span>
+              <input id="lifeMorning" type="time" value="08:30">
+            </label>
+            <label class="time-field" for="lifeWorkStart">
+              <span>上班</span>
+              <input id="lifeWorkStart" type="time" value="10:00">
+            </label>
+            <label class="time-field" for="lifeLunch">
+              <span>午休</span>
+              <input id="lifeLunch" type="time" value="12:00">
+            </label>
+            <label class="time-field" for="lifeAfternoonStart">
+              <span>下午上班</span>
+              <input id="lifeAfternoonStart" type="time" value="14:00">
+            </label>
+            <label class="time-field" for="lifeWorkEnd">
+              <span>下班</span>
+              <input id="lifeWorkEnd" type="time" value="19:00">
+            </label>
+            <label class="time-field" for="lifeSleep">
+              <span>睡觉</span>
+              <input id="lifeSleep" type="time" value="22:30">
+            </label>
+          </div>
+          <p id="lifeError" class="field-error hidden"></p>
+          <p class="life-hint">修改后立即生效并自动保存。上班前 15 分钟、午休前 15 分钟、下班前 15 分钟也会有小提醒。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <button id="aboutButton" class="link" type="button">关于小鲸</button>
+    <button id="resetAllButton" class="link danger" type="button">恢复默认设置</button>
+    <span class="foot-note">所有设置立即生效</span>
+    <button id="quitButton" class="link danger" type="button">退出小鲸</button>
+  </footer>
+</div>
+
+<div id="avatarModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="小鲸的挽留">
+  <div class="modal-card">
+    <p id="avatarModalText" class="modal-text"></p>
+    <div class="modal-actions">
+      <button id="avatarKeep" class="secondary" type="button">保留默认小鲸</button>
+      <button id="avatarContinue" class="primary" type="button">继续上传</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+<script src="settings.js"></script>
+</body>
+</html>

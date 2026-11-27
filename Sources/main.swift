@@ -1,6 +1,7 @@
 import Cocoa
 import WebKit
 import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - Constants
 
@@ -72,7 +73,7 @@ final class PetPanel: NSPanel {
 // MARK: - App delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler,
-                         WKNavigationDelegate, NSMenuDelegate {
+                         WKNavigationDelegate, NSMenuDelegate, SettingsWindowDelegate {
 
     private var panel: PetPanel!
     private var webView: WKWebView!
@@ -80,11 +81,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var launchAtLoginItem: NSMenuItem?
     private var contextMenu: NSMenu?
     private var chatWindowController: ChatWindowController?
+    private var settingsWindowController: SettingsWindowController?
 
     private var moveTimer: Timer?
     private var cursorTimer: Timer?
     /// Target window origin in canonical screen space (see `canonicalPoint`).
-    private var moveTarget: CGPoint?
+    private var moveTarget: CGPoint? {
+        didSet {
+            if moveTarget == nil {
+                moveTimer?.invalidate()
+                moveTimer = nil
+            } else {
+                startMoveLoop()
+            }
+        }
+    }
     private var moveSpeed: CGFloat = 0
     private var lastMoveTime = CACurrentMediaTime()
     private var lastPosReport: CFTimeInterval = 0
@@ -122,8 +133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var lifeReminders: Bool
     private var freeRoam: Bool
     private var petScale: CGFloat
+    private var petName: String
+    private var petSpeedMultiplier: Double
+    private var lifeSchedule: LifeSchedule
     private var sizeMenuItems: [NSMenuItem] = []
     private var chatQuota: Int
+    private var apiKeyAccessResolved = false
     private var autoWander: Bool {
         didSet {
             UserDefaults.standard.set(autoWander, forKey: "autoWander")
@@ -161,6 +176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         lifeReminders = UserDefaults.standard.object(forKey: "lifeReminders") as? Bool ?? true
         freeRoam = UserDefaults.standard.object(forKey: "freeRoam") as? Bool ?? true
         petScale = min(max(CGFloat(UserDefaults.standard.object(forKey: "petScale") as? Double ?? 1.0), 0.8), 1.5)
+        petName = PetPreferences.name
+        petSpeedMultiplier = PetPreferences.moveSpeed
+        lifeSchedule = PetPreferences.lifeSchedule
         chatQuota = max(0, UserDefaults.standard.integer(forKey: "chatQuota"))
         autoWander = UserDefaults.standard.object(forKey: "autoWander") as? Bool ?? true
         super.init()
@@ -187,7 +205,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         loadSounds()
         registerScreenNotifications()
         startCursorTracking()
-        startMoveLoop()
         startLifeHeartbeat()
         loadPetPage()
 
@@ -195,6 +212,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 guard let self = self, self.pageReady else { return }
                 self.evaluate("window.PetAPI && window.PetAPI.welcome()")
+            }
+        }
+        if ProcessInfo.processInfo.environment["PET_DEBUG_SETTINGS"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.settingsAction()
+            }
+        }
+        if let directory = ProcessInfo.processInfo.environment["PET_DEBUG_SETTINGS_DIR"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                guard let self = self, let controller = self.settingsWindowController else {
+                    NSApp.terminate(nil)
+                    return
+                }
+                try? FileManager.default.createDirectory(
+                    atPath: directory, withIntermediateDirectories: true)
+                let url = URL(fileURLWithPath: directory)
+                    .appendingPathComponent("mac-settings.png")
+                controller.captureSnapshot(to: url) {
+                    NSApp.terminate(nil)
+                }
             }
         }
         if smokeTest {
@@ -363,25 +400,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            let image = NSImage(systemSymbolName: "fish.fill", accessibilityDescription: "小鲸桌面宠物")
+            let image = NSImage(systemSymbolName: "fish.fill", accessibilityDescription: "\(petName)桌面宠物")
             image?.isTemplate = true
             if let image = image {
                 button.image = image
             } else {
                 button.title = "🐋"
             }
-            button.toolTip = "小鲸 · 桌面宠物"
+            button.toolTip = "\(petName) · 桌面宠物"
         }
 
+        rebuildStatusMenu()
+    }
+
+    private func rebuildStatusMenu() {
+        guard let statusItem = statusItem else { return }
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        menu.addItem(makeMenuItem("让小鲸说句话", action: #selector(speakAction)))
-        menu.addItem(makeMenuItem("喂一碗白米饭", action: #selector(feedAction)))
+        menu.addItem(makeMenuItem("让\(petName)说句话", action: #selector(speakAction)))
+        menu.addItem(makeMenuItem("喂\(petName)一碗白米饭", action: #selector(feedAction)))
         let chat = makeMenuItem(chatMenuTitle, action: #selector(openChatAction))
         chat.tag = 106
         menu.addItem(chat)
-        menu.addItem(makeMenuItem("配置 DeepSeek API…", action: #selector(configureDeepSeekAction)))
         menu.addItem(NSMenuItem.separator())
         let wander = makeMenuItem("自动散步", action: #selector(toggleWanderAction))
         wander.tag = 101
@@ -393,21 +434,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         size.submenu = makePetSizeMenu(track: true)
         menu.addItem(size)
         menu.addItem(makeMenuItem("回到屏幕右下角", action: #selector(bottomRightAction)))
-        let hide = makeMenuItem("隐藏小鲸", action: #selector(toggleVisibilityAction), key: "h")
+        let hide = makeMenuItem("隐藏\(petName)", action: #selector(toggleVisibilityAction), key: "h")
         hide.tag = 102
         menu.addItem(hide)
         menu.addItem(NSMenuItem.separator())
         let sound = makeMenuItem("音效", action: #selector(toggleSoundAction))
         sound.tag = 103
         menu.addItem(sound)
-        let life = makeMenuItem("生活提醒", action: #selector(toggleLifeRemindersAction))
-        life.tag = 105
-        menu.addItem(life)
         let login = makeMenuItem("开机自启", action: #selector(toggleLaunchAtLoginAction))
         login.tag = 104
         menu.addItem(login)
         launchAtLoginItem = login
-        menu.addItem(makeMenuItem("关于小鲸", action: #selector(aboutAction)))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeMenuItem("设置…", action: #selector(settingsAction)))
+        menu.addItem(makeMenuItem("关于\(petName)", action: #selector(aboutAction)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("退出", action: #selector(quitAction), key: "q"))
         statusItem.menu = menu
@@ -455,6 +495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         evaluate("window.PetAPI && window.PetAPI.setScale(\(clamped))")
         clampToVisibleScreen()
         updateMenuStates()
+        settingsWindowController?.refresh()
     }
 
     private func loadPetPage() {
@@ -486,13 +527,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             item.state = abs(petScale - preset.scale) < 0.01 ? .on : .off
         }
         if let item = menu.item(withTag: 102) {
-            item.title = isHiddenByUser ? "显示小鲸" : "隐藏小鲸"
+            item.title = isHiddenByUser ? "显示\(petName)" : "隐藏\(petName)"
         }
         if let item = menu.item(withTag: 103) {
             item.state = soundOn ? .on : .off
-        }
-        if let item = menu.item(withTag: 105) {
-            item.state = lifeReminders ? .on : .off
         }
         if let item = menu.item(withTag: 106) {
             item.title = chatMenuTitle
@@ -527,6 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             updateMenuStates()
             evaluate("window.PetAPI && window.PetAPI.setHidden(false)")
             evaluate("window.PetAPI && window.PetAPI.onShown()")
+            settingsWindowController?.refresh()
         }
     }
 
@@ -541,15 +580,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc private func toggleWanderAction() {
-        autoWander.toggle()
-        evaluate("window.PetAPI && window.PetAPI.setWandering(\(autoWander ? "true" : "false"))")
+        setWandering(!autoWander)
     }
 
     @objc private func toggleFreeRoamAction() {
-        freeRoam.toggle()
-        UserDefaults.standard.set(freeRoam, forKey: "freeRoam")
-        updateMenuStates()
-        evaluate("window.PetAPI && window.PetAPI.setFreeRoam(\(freeRoam ? "true" : "false"))")
+        setFreeRoamEnabled(!freeRoam)
     }
 
     @objc private func bottomRightAction() {
@@ -580,16 +615,339 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             evaluate("window.PetAPI && window.PetAPI.setHidden(true)")
             panel.orderOut(nil)
             updateMenuStates()
+            settingsWindowController?.refresh()
         }
     }
 
     @objc private func toggleLifeRemindersAction() {
-        lifeReminders.toggle()
+        setLifeReminders(!lifeReminders)
+    }
+
+    private func setWandering(_ enabled: Bool) {
+        guard autoWander != enabled else { return }
+        autoWander = enabled
+        evaluate("window.PetAPI && window.PetAPI.setWandering(\(enabled ? "true" : "false"))")
+        settingsWindowController?.refresh()
+    }
+
+    private func setFreeRoamEnabled(_ enabled: Bool) {
+        guard freeRoam != enabled else { return }
+        freeRoam = enabled
+        UserDefaults.standard.set(freeRoam, forKey: "freeRoam")
+        updateMenuStates()
+        evaluate("window.PetAPI && window.PetAPI.setFreeRoam(\(enabled ? "true" : "false"))")
+        settingsWindowController?.refresh()
+    }
+
+    private func setSoundEnabled(_ enabled: Bool) {
+        guard soundOn != enabled else { return }
+        soundOn = enabled
+        UserDefaults.standard.set(soundOn, forKey: "soundOn")
+        updateMenuStates()
+        if soundOn { playSound("boop") }
+        evaluate("window.PetAPI && window.PetAPI.setSound(\(soundOn ? "true" : "false"))")
+        settingsWindowController?.refresh()
+    }
+
+    private func setLifeReminders(_ enabled: Bool) {
+        guard lifeReminders != enabled else { return }
+        lifeReminders = enabled
         UserDefaults.standard.set(lifeReminders, forKey: "lifeReminders")
         updateMenuStates()
-        evaluate("window.PetAPI && window.PetAPI.setLifeReminders(\(lifeReminders ? "true" : "false"))")
-        if lifeReminders {
+        evaluate("window.PetAPI && window.PetAPI.setLifeReminders(\(enabled ? "true" : "false"))")
+        if enabled {
             evaluate("window.PetAPI && window.PetAPI.checkLifeSchedule()")
+        }
+        settingsWindowController?.refresh()
+    }
+
+    private func setVisible(_ visible: Bool) {
+        if visible {
+            ensureVisible()
+        } else if !isHiddenByUser {
+            toggleVisibilityAction()
+        }
+        settingsWindowController?.refresh()
+    }
+
+    private var launchAtLoginAvailable: Bool {
+        if #available(macOS 13.0, *) { return true }
+        return false
+    }
+
+    private var launchAtLoginEnabled: Bool {
+        guard #available(macOS 13.0, *) else { return false }
+        return SMAppService.mainApp.status == .enabled
+    }
+
+    private var launchAtLoginNote: String {
+        guard #available(macOS 13.0, *) else { return "需要 macOS 13 或更高版本。" }
+        switch SMAppService.mainApp.status {
+        case .requiresApproval:
+            return "等待系统批准；开启后会打开系统设置。"
+        case .enabled:
+            return "已开启，登录系统后会自动出现。"
+        default:
+            return "登录系统后自动启动\(petName)。"
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        guard launchAtLoginAvailable else {
+            settingsWindowController?.refresh()
+            return
+        }
+        guard launchAtLoginEnabled != enabled else {
+            settingsWindowController?.refresh()
+            return
+        }
+        toggleLaunchAtLoginAction()
+        settingsWindowController?.refresh()
+    }
+
+    private func applyPetName(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = String((trimmed.isEmpty ? "小鲸" : trimmed).prefix(20))
+        guard next != petName else {
+            settingsWindowController?.refresh()
+            return
+        }
+        petName = next
+        PetPreferences.saveName(petName)
+        rebuildStatusMenu()
+        statusItem?.button?.toolTip = "\(petName) · 桌面宠物"
+        evaluate("window.PetAPI && window.PetAPI.setName(\(jsonLiteral(petName)))")
+        chatWindowController?.updatePersonalization(name: petName,
+                                                    avatarImage: PetPreferences.avatarImage())
+        settingsWindowController?.refresh()
+    }
+
+    private func applyMoveSpeed(_ raw: Double) {
+        let clamped = min(max(raw, 0.5), 2.0)
+        petSpeedMultiplier = clamped
+        PetPreferences.saveMoveSpeed(clamped)
+        evaluate("window.PetAPI && window.PetAPI.setMoveSpeed(\(clamped))")
+        settingsWindowController?.refresh()
+    }
+
+    private func applyLifeSchedule(_ snapshot: [String: Any]) {
+        let schedule = LifeSchedule(snapshot: snapshot, fallback: lifeSchedule)
+        guard schedule.isChronological else {
+            settingsWindowController?.showError(
+                "时间需要按从早到晚排列：早安 → 上班 → 午休 → 下午上班 → 下班 → 睡觉。")
+            settingsWindowController?.refresh()
+            return
+        }
+        lifeSchedule = schedule
+        PetPreferences.saveLifeSchedule(schedule)
+        evaluate("window.PetAPI && window.PetAPI.setLifeSchedule(\(jsonLiteral(schedule.dictionary)), true)")
+        settingsWindowController?.refresh()
+    }
+
+    private func applyAvatarToLayers() {
+        let dataURL = PetPreferences.avatarDataURL() ?? ""
+        evaluate("window.PetAPI && window.PetAPI.setAvatar(\(jsonLiteral(dataURL)))")
+        chatWindowController?.updatePersonalization(name: petName,
+                                                    avatarImage: PetPreferences.avatarImage())
+        settingsWindowController?.refresh()
+    }
+
+    private func pickAvatar() {
+        let panel = NSOpenPanel()
+        panel.title = "选择\(petName)的新形象"
+        panel.message = "建议使用透明背景的 PNG。默认的小鲸形象会一直保留，随时可以恢复。"
+        panel.prompt = "使用这张图片"
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try PetPreferences.normalizedAvatarData(from: url)
+            try PetPreferences.saveCustomAvatar(data)
+            applyAvatarToLayers()
+        } catch {
+            settingsWindowController?.showError(error.localizedDescription)
+        }
+    }
+
+    private func resetAvatar() {
+        PetPreferences.removeCustomAvatar()
+        applyAvatarToLayers()
+    }
+
+    private func resetAllSettings() {
+        let alert = NSAlert()
+        alert.messageText = "恢复默认设置？"
+        alert.informativeText = """
+        名字、形象、大小、移动速度、各项开关和生活提醒时间都会恢复默认。
+        AI 对话次数和 DeepSeek API Key 不受影响。
+        """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "恢复默认")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        petName = "小鲸"
+        PetPreferences.saveName(petName)
+        PetPreferences.removeCustomAvatar()
+
+        autoWander = true
+        UserDefaults.standard.set(true, forKey: "autoWander")
+        freeRoam = true
+        UserDefaults.standard.set(true, forKey: "freeRoam")
+        soundOn = true
+        UserDefaults.standard.set(true, forKey: "soundOn")
+        lifeReminders = true
+        UserDefaults.standard.set(true, forKey: "lifeReminders")
+
+        lifeSchedule = .defaults
+        PetPreferences.saveLifeSchedule(lifeSchedule)
+        petSpeedMultiplier = 1.0
+        PetPreferences.saveMoveSpeed(petSpeedMultiplier)
+        petScale = 1.0
+        UserDefaults.standard.set(1.0, forKey: "petScale")
+
+        ensureVisible()
+        rebuildStatusMenu()
+        statusItem?.button?.toolTip = "\(petName) · 桌面宠物"
+        applyPetScale(1.0)
+        evaluate("window.PetAPI && window.PetAPI.setName(\(jsonLiteral(petName)))")
+        evaluate("window.PetAPI && window.PetAPI.setAvatar('')")
+        evaluate("window.PetAPI && window.PetAPI.setMoveSpeed(1.0)")
+        evaluate("window.PetAPI && window.PetAPI.setWandering(true)")
+        evaluate("window.PetAPI && window.PetAPI.setFreeRoam(true)")
+        evaluate("window.PetAPI && window.PetAPI.setSound(true)")
+        evaluate("window.PetAPI && window.PetAPI.setLifeReminders(true)")
+        evaluate("window.PetAPI && window.PetAPI.setLifeSchedule(\(jsonLiteral(lifeSchedule.dictionary)), true)")
+        evaluate("window.PetAPI && window.PetAPI.checkLifeSchedule()")
+
+        if launchAtLoginEnabled {
+            toggleLaunchAtLoginAction()
+        }
+        chatWindowController?.updatePersonalization(name: petName,
+                                                    avatarImage: PetPreferences.avatarImage())
+        updateMenuStates()
+        settingsWindowController?.refresh()
+    }
+
+    private func doubleValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let value = value as? Double { return value }
+        return nil
+    }
+
+    private func jsonLiteral(_ value: Any) -> String {
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value),
+           let string = String(data: data, encoding: .utf8) {
+            return string
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+           let string = String(data: data, encoding: .utf8) {
+            return String(string.dropFirst().dropLast())
+        }
+        return "null"
+    }
+
+    // MARK: Settings window bridge
+
+    func settingsSnapshot() -> [String: Any] {
+        [
+            "platform": "macos",
+            "name": petName,
+            "avatarCustom": PetPreferences.hasCustomAvatar,
+            "scale": Double(petScale),
+            "scalePresets": Self.petScalePresets.map { ["label": $0.title, "value": Double($0.scale)] },
+            "moveSpeed": petSpeedMultiplier,
+            "speedRange": ["min": 0.5, "max": 2.0, "step": 0.1],
+            "soundOn": soundOn,
+            "autoWander": autoWander,
+            "freeRoam": freeRoam,
+            "lifeReminders": lifeReminders,
+            "lifeSchedule": lifeSchedule.dictionary,
+            "visible": !isHiddenByUser,
+            "launchAtLogin": launchAtLoginEnabled,
+            "launchAtLoginAvailable": launchAtLoginAvailable,
+            "launchAtLoginNote": launchAtLoginNote,
+            "chatQuota": chatQuota,
+            "hasAPIKey": hasDeepSeekKey(),
+            "apiKeyStatus": apiKeyStatusText(),
+            "apiKeyLocalAvailable": DeepSeekConfigStore.localConfigFileExists &&
+                !DeepSeekConfigStore.isAccessGranted
+        ]
+    }
+
+    func settingsAvatarPayload() -> [String: Any] {
+        let data = PetPreferences.avatarDataURL() ?? ""
+        return ["data": data, "custom": !data.isEmpty]
+    }
+
+    func settingsWindow(_ controller: SettingsWindowController,
+                        didReceive message: [String: Any]) {
+        guard let type = message["type"] as? String else { return }
+        if type == "set" {
+            guard let key = message["key"] as? String else { return }
+            handleSettingsSet(key, value: message["value"])
+            return
+        }
+        guard type == "action", let action = message["name"] as? String else { return }
+        switch action {
+        case "speak":
+            speakAction()
+        case "feed":
+            feedAction()
+        case "chat":
+            openChatAction()
+        case "configureApi":
+            configureDeepSeekAction()
+        case "readLocalApi":
+            DeepSeekConfigStore.grantAccess()
+            apiKeyAccessResolved = true
+            chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+            settingsWindowController?.refresh()
+        case "bottomRight":
+            bottomRightAction()
+        case "about":
+            aboutAction()
+        case "pickAvatar":
+            pickAvatar()
+        case "resetAvatar":
+            resetAvatar()
+        case "resetAll":
+            resetAllSettings()
+        case "quit":
+            quitAction()
+        case "close":
+            controller.close()
+        default:
+            break
+        }
+    }
+
+    private func handleSettingsSet(_ key: String, value: Any?) {
+        switch key {
+        case "autoWander":
+            if let enabled = value as? Bool { setWandering(enabled) }
+        case "freeRoam":
+            if let enabled = value as? Bool { setFreeRoamEnabled(enabled) }
+        case "soundOn":
+            if let enabled = value as? Bool { setSoundEnabled(enabled) }
+        case "lifeReminders":
+            if let enabled = value as? Bool { setLifeReminders(enabled) }
+        case "visible":
+            if let visible = value as? Bool { setVisible(visible) }
+        case "launchAtLogin":
+            if let enabled = value as? Bool { setLaunchAtLogin(enabled) }
+        case "petScale":
+            if let scale = doubleValue(value) { applyPetScale(CGFloat(scale)) }
+        case "moveSpeed":
+            if let speed = doubleValue(value) { applyMoveSpeed(speed) }
+        case "name":
+            if let name = value as? String { applyPetName(name) }
+        case "lifeSchedule":
+            if let snapshot = value as? [String: Any] { applyLifeSchedule(snapshot) }
+        default:
+            break
         }
     }
 
@@ -599,8 +957,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         "AI 对话（剩余 \(chatQuota) 次）"
     }
 
+    private func ensureAPIKeyAccess() {
+        guard !apiKeyAccessResolved else { return }
+        // Resolve before showing the alert so a re-entrant status refresh
+        // cannot stack a second permission prompt.
+        apiKeyAccessResolved = true
+
+        if ProcessInfo.processInfo.environment["PET_ALLOW_LOCAL_API_KEY"] == "1" {
+            DeepSeekConfigStore.grantAccess()
+            return
+        }
+
+        guard DeepSeekConfigStore.localConfigFileExists else {
+            DeepSeekConfigStore.grantAccess()
+            return
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "读取本机 API Key？"
+        alert.informativeText = """
+        检测到本机已有 DeepSeek API Key 配置文件：
+        \(DeepSeekConfigStore.displayPath)
+
+        是否允许\(petName)读取其中的 API Key？选择「手动填写」则不会读取该文件。
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "允许读取")
+        alert.addButton(withTitle: "手动填写")
+        if alert.runModal() == .alertFirstButtonReturn {
+            DeepSeekConfigStore.grantAccess()
+        }
+    }
+
     private func hasDeepSeekKey() -> Bool {
-        DeepSeekConfigStore.hasAPIKey()
+        ensureAPIKeyAccess()
+        return DeepSeekConfigStore.hasAPIKey()
+    }
+
+    private func apiKeyStatusText() -> String {
+        if hasDeepSeekKey() {
+            return "已配置 API Key，可以进行 AI 对话。"
+        }
+        if !DeepSeekConfigStore.isAccessGranted && DeepSeekConfigStore.localConfigFileExists {
+            return "检测到本机已有配置文件，尚未读取；可手动填写或读取本机配置。"
+        }
+        return "尚未配置 API Key；配置后才能进行 AI 对话。"
     }
 
     @objc private func openChatAction() {
@@ -608,6 +1010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let controller = ChatWindowController(
                 remaining: chatQuota,
                 hasAPIKey: hasDeepSeekKey(),
+                petName: petName,
+                avatarImage: PetPreferences.avatarImage(),
                 onConsumeQuota: { [weak self] in self?.consumeChatQuota() ?? false },
                 onRequestFeed: { [weak self] in self?.feedAction() },
                 onConfigureKey: { [weak self] in self?.configureDeepSeekAction() }
@@ -624,6 +1028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         UserDefaults.standard.set(chatQuota, forKey: "chatQuota")
         updateMenuStates()
         chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+        settingsWindowController?.refresh()
     }
 
     private func consumeChatQuota() -> Bool {
@@ -632,6 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         UserDefaults.standard.set(chatQuota, forKey: "chatQuota")
         updateMenuStates()
         chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+        settingsWindowController?.refresh()
         return true
     }
 
@@ -643,7 +1049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         模型：deepseek-flash（DeepSeek-V4.1-Flash）
         接口：https://api.deepseek.com/chat/completions
 
-        API Key 只保存在本机，不会写入 Git：
+        API Key 保存在本机配置文件（权限 600）：
         \(DeepSeekConfigStore.displayPath)
         """
         alert.alertStyle = .informational
@@ -663,6 +1069,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             do {
                 try DeepSeekConfigStore.saveAPIKey(key)
                 chatWindowController?.update(remaining: chatQuota, hasAPIKey: hasDeepSeekKey())
+                settingsWindowController?.refresh()
                 if chatWindowController == nil && !key.isEmpty {
                     openChatAction()
                 }
@@ -688,11 +1095,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc private func toggleSoundAction() {
-        soundOn.toggle()
-        UserDefaults.standard.set(soundOn, forKey: "soundOn")
-        updateMenuStates()
-        if soundOn { playSound("boop") }
-        evaluate("window.PetAPI && window.PetAPI.setSound(\(soundOn ? "true" : "false"))")
+        setSoundEnabled(!soundOn)
     }
 
     @objc private func toggleLaunchAtLoginAction() {
@@ -712,6 +1115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             case .requiresApproval:
                 SMAppService.openSystemSettingsLoginItems()
                 updateLaunchAtLoginMenu()
+                settingsWindowController?.refresh()
                 return
             default:
                 try service.register()
@@ -727,7 +1131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         updateLaunchAtLoginMenu()
         if service.status == .requiresApproval {
             let alert = NSAlert()
-            alert.messageText = "请在系统设置中允许小鲸开机自启"
+            alert.messageText = "请在系统设置中允许\(petName)开机自启"
             alert.informativeText = "打开「系统设置 → 通用 → 登录项与扩展」，在“允许在后台”中启用 ClaudePet。"
             alert.addButton(withTitle: "打开系统设置")
             alert.addButton(withTitle: "稍后")
@@ -735,13 +1139,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 SMAppService.openSystemSettingsLoginItems()
             }
         }
+        settingsWindowController?.refresh()
+    }
+
+    @objc private func settingsAction() {
+        ensureVisible()
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(delegate: self)
+        }
+        settingsWindowController?.present()
     }
 
     @objc private func aboutAction() {
         ensureVisible()
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "小鲸 · 桌面宠物"
+        alert.messageText = "\(petName) · 桌面宠物"
         alert.informativeText = """
         一只爱吃白米饭的蓝鲸少女，会在你的桌面上散步、奔跑。
 
@@ -751,10 +1164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         · 每喂一碗白米饭，按心情随机增加 0～2 次 AI 对话次数
         · 按「AI 对话」右边的剩余次数，消耗次数提问
 
-        生活提醒默认按 10:00 上班、12:00 下班、14:00 上班、19:00 下班
-        的作息推送，可在菜单栏「生活提醒」中关闭。
+        菜单栏「设置…」可以调整名字、形象、移动速度、大小和各项开关。
+        生活提醒当前按 \(lifeSchedule.morning) 早安、\(lifeSchedule.workStart) 上班、
+        \(lifeSchedule.lunch) 午休、\(lifeSchedule.afternoonStart) 下午上班、
+        \(lifeSchedule.workEnd) 下班、\(lifeSchedule.sleep) 睡觉推送，
+        也可以在设置里改成自己的作息。
 
-        形象直接取自你提供的蓝发鲸鱼少女原图，仅做背景抠图；
+        形象可以上传自己的图片，默认的小鲸形象会一直保留，随时可以恢复；
         可见大小限制在 3cm × 3cm 以内。
         """
         alert.alertStyle = .informational
@@ -780,7 +1196,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let chat = makeMenuItem(chatMenuTitle, action: #selector(openChatAction))
         chat.tag = 106
         menu.addItem(chat)
-        menu.addItem(makeMenuItem("配置 DeepSeek API…", action: #selector(configureDeepSeekAction)))
         menu.addItem(NSMenuItem.separator())
         let wander = makeMenuItem(autoWander ? "停止散步" : "开始散步",
                                   action: #selector(toggleWanderAction))
@@ -793,9 +1208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.addItem(size)
         menu.addItem(makeMenuItem("回到屏幕右下角", action: #selector(bottomRightAction)))
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(makeMenuItem(isHiddenByUser ? "显示小鲸" : "隐藏小鲸",
+        menu.addItem(makeMenuItem(isHiddenByUser ? "显示\(petName)" : "隐藏\(petName)",
                                   action: #selector(toggleVisibilityAction)))
         menu.addItem(makeMenuItem("开机自启", action: #selector(toggleLaunchAtLoginAction)))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeMenuItem("设置…", action: #selector(settingsAction)))
         menu.addItem(makeMenuItem("退出", action: #selector(quitAction)))
         contextMenu = menu
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
@@ -814,6 +1231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // MARK: Window movement
 
     private func startMoveLoop() {
+        guard moveTimer == nil else { return }
         moveTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.tickMovement()
         }
@@ -1012,10 +1430,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let factor = step / distance
             setPanelOrigin(NSPoint(x: current.x + dx * factor,
                                    y: current.y + dy * factor))
-            // The bubble and the lift state are driven by onPosition. During
-            // movement report every frame so the speech box never lingers in
-            // the old spot near an edge.
-            reportPosition(force: true)
+            // The bubble and lift follow movement at up to 30 Hz while the
+            // window itself keeps moving at 60 Hz.
+            reportPosition()
         }
 
         if smokeTest {
@@ -1056,21 +1473,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 NSLog("ClaudePet roamTrace PROBE edge=\(edge) start=\(startX) target=\(targetX) active=\(screen.localizedName) screens=\(NSScreen.screens.map { $0.localizedName })")
             }
         }
-    }
-
-    private func animateWindow(to origin: NSPoint) {
-        if traceDrag {
-            NSLog("ClaudePet dragTrace ANIMATE from=\(panel.frame.origin) target=\(origin) dragging=\(dragging)")
-        }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.55
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().setFrameOrigin(origin)
-        }, completionHandler: { [weak self] in
-            guard let self = self, !self.dragging else { return }
-            self.savePosition(at: origin)
-            self.reportPosition(force: true)
-        })
     }
 
     private func clampToVisibleScreen() {
@@ -1130,7 +1532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func reportPosition(force: Bool = false) {
         guard pageReady else { return }
         let now = CACurrentMediaTime()
-        if !force && now - lastPosReport < 0.15 { return }
+        if !force && now - lastPosReport < (1.0 / 30.0) { return }
         lastPosReport = now
         // Global point has a single value for a given window origin, so this
         // no longer depends on which screen `motionScreen` currently resolves
@@ -1156,7 +1558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         refreshHitRect()
         let point = NSEvent.mouseLocation
         let inside = hitRect.width > 1 && hitRect.height > 1 &&
-                     hitRect.insetBy(dx: -8, dy: -8).contains(point)
+                     hitRect.contains(point)
         if panel.ignoresMouseEvents != !inside {
             panel.ignoresMouseEvents = !inside
         }
@@ -1211,6 +1613,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             smokeStartX = panel.frame.origin.x
             smokeStartY = panel.frame.origin.y
             evaluate("window.PetAPI && window.PetAPI.setScale(\(petScale))")
+            evaluate("window.PetAPI && window.PetAPI.setName(\(jsonLiteral(petName)))")
+            evaluate("window.PetAPI && window.PetAPI.setMoveSpeed(\(petSpeedMultiplier))")
+            evaluate("window.PetAPI && window.PetAPI.setLifeSchedule(\(jsonLiteral(lifeSchedule.dictionary)), false)")
+            if let avatar = PetPreferences.avatarDataURL() {
+                evaluate("window.PetAPI && window.PetAPI.setAvatar(\(jsonLiteral(avatar)))")
+            } else {
+                evaluate("window.PetAPI && window.PetAPI.setAvatar('')")
+            }
             sendMetrics()
             reportPosition(force: true)
             evaluate("window.PetAPI && window.PetAPI.setWandering(\(autoWander ? "true" : "false"))")
@@ -1347,6 +1757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 UserDefaults.standard.set(soundOn, forKey: "soundOn")
             }
             updateMenuStates()
+            settingsWindowController?.refresh()
 
         case "log":
             if let text = body["text"] as? String { NSLog("ClaudePet: \(text)") }

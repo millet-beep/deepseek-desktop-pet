@@ -20,7 +20,7 @@ fs.rmSync(runtime, { recursive: true, force: true });
 fs.mkdirSync(assetsDir, { recursive: true });
 fs.mkdirSync(soundsDir, { recursive: true });
 
-for (const file of ['index.html', 'style.css', 'pet.js']) {
+for (const file of ['index.html', 'style.css', 'pet.js', 'settings.html', 'settings.css', 'settings.js']) {
   copyFile(path.join(root, 'web', file), path.join(webDir, file));
 }
 

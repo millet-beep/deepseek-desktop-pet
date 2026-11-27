@@ -6,6 +6,7 @@
   const sendButton = document.getElementById('send');
   const sendIcon = document.getElementById('sendIcon');
   const typing = document.getElementById('typing');
+  const typingLabel = document.getElementById('typingLabel');
   const remainingBadge = document.getElementById('remainingBadge');
 
   const banner = document.getElementById('banner');
@@ -30,6 +31,8 @@
     configPath: '',
     model: 'deepseek-flash',
     baseURL: 'https://api.deepseek.com',
+    name: '小鲸',
+    avatar: '',
     sending: false,
     error: '',
     history: [],
@@ -49,7 +52,7 @@
     if (role === 'assistant') {
       const avatar = document.createElement('img');
       avatar.className = 'avatar message-avatar';
-      avatar.src = 'avatar.png';
+      avatar.src = state.avatar || 'avatar.png';
       avatar.alt = '';
       row.appendChild(avatar);
     }
@@ -67,6 +70,22 @@
     requestAnimationFrame(() => {
       transcript.scrollTop = transcript.scrollHeight;
     });
+  }
+
+  function applyPersonalization(name, avatar) {
+    if (typeof name === 'string' && name.trim()) {
+      state.name = name.trim();
+      const nameElement = document.querySelector('.identity .name');
+      if (nameElement) nameElement.textContent = state.name;
+      if (typingLabel) typingLabel.textContent = `${state.name}正在海里思考……`;
+      questionInput.placeholder = `问问${state.name}……`;
+      document.title = `${state.name} · DeepSeek AI 对话`;
+    }
+    if (typeof avatar === 'string') state.avatar = avatar;
+    const source = state.avatar || 'avatar.png';
+    for (const image of document.querySelectorAll('img.avatar')) {
+      image.src = source;
+    }
   }
 
   function updateSendState() {
@@ -138,6 +157,7 @@
     if (next.configPath) state.configPath = next.configPath;
     if (next.model) state.model = next.model;
     if (next.baseURL) state.baseURL = next.baseURL;
+    applyPersonalization(next.name, next.avatar);
     configPath.textContent = state.configPath || '%APPDATA%\\ClaudePet\\config.json';
     renderAll();
   }
@@ -312,6 +332,11 @@
 
   API.onOpenConfig(() => {
     openConfigModal();
+  });
+
+  API.onPersonalization((data) => {
+    if (!data) return;
+    applyPersonalization(data.name, data.avatar);
   });
 
   init();

@@ -14,8 +14,19 @@
   const hitArea = document.getElementById("hitArea");
   const bubble = document.getElementById("bubble");
   const bubbleText = document.getElementById("bubbleText");
+  const bubbleName = document.querySelector(".bubble-name");
+  const petImage = document.getElementById("petImage");
+  const avatarImage = document.querySelector(".avatar");
   const fxLayer = document.getElementById("fx");
   const hint = document.getElementById("hint");
+
+  const DEFAULT_PET_IMAGE = petImage
+    ? petImage.getAttribute("src") || "assets/claude-chan-cutout.png"
+    : "assets/claude-chan-cutout.png";
+  const DEFAULT_AVATAR_IMAGE = avatarImage
+    ? avatarImage.getAttribute("src") || "assets/avatar.png"
+    : "assets/avatar.png";
+  const DEFAULT_PET_NAME = "小鲸";
 
   const post = (message) => {
     try {
@@ -47,14 +58,14 @@
       "我把今天的星星都藏在眼睛里了，看见了吗？",
       "别一直盯着屏幕嘛，眨眨眼。",
       "如果写代码卡住了，就先去盛一碗饭。",
-      "我是小鲸，不是小鲸鱼，是很有礼貌的小鲸。",
+      "我是{name}，不是小鲸鱼，是很有礼貌的桌面宠物。",
       "桌面这么大，我想多走两步。",
       "你刚刚是不是想摸我头？允许了。",
       "白米饭……热热的，软软的，香香的。",
       "再点我，我就要开始讲鲸鱼冷知识了。",
       "我没有偷吃你的零食，我只是在检查保质期。",
       "今天的风是从窗口吹进来的，还是从风扇吹进来的？",
-      "如果累了，就和小鲸一起发五分钟的呆。",
+      "如果累了，就和{name}一起发五分钟的呆。",
       "我尾巴上的水花，是不是很漂亮？",
       "报告！桌面很干净，可以放心摸鱼。",
       "唔……你身上有白米饭的味道。",
@@ -100,7 +111,7 @@
       "老板画的饼太大，还是白米饭实在。",
       "我很忙，忙着计算距离下班还有多久。",
       "咖啡是打工人的汽油，白米饭是终点站。",
-      "不要跟我谈理想，我的理想是 19 点下班。",
+      "不要跟我谈理想，我的理想是 {workEnd}下班。",
       "别问我为什么盯着屏幕，我在等它自己把活干完。",
       "工位是租的，命是自己的，饭要按时吃。",
       "摸鱼不是偷懒，是打工人的系统自动更新。"
@@ -146,8 +157,70 @@
   };
 
   // ---------------------------------------------------------------------
-  // 打工人作息提醒（10:00 上班 / 12:00 下班 / 14:00 上班 / 19:00 下班）
+  // 打工人作息提醒（默认 08:30 早安 / 10:00 上班 / 12:00 午休 /
+  // 14:00 下午上班 / 19:00 下班 / 22:30 睡觉，可在设置中调整）
   // ---------------------------------------------------------------------
+
+  const DEFAULT_LIFE_SCHEDULE = {
+    morning: "08:30",
+    workStart: "10:00",
+    lunch: "12:00",
+    afternoonStart: "14:00",
+    workEnd: "19:00",
+    sleep: "22:30"
+  };
+
+  const LIFE_SCHEDULE_TIMES = {
+    morning: { fixed: "morning" },
+    "pre-work": { base: "workStart", offset: -15 },
+    "work-start": { base: "workStart" },
+    "lunch-pre": { base: "lunch", offset: -15 },
+    lunch: { base: "lunch" },
+    "nap-end": { base: "afternoonStart", offset: -15 },
+    "afternoon-start": { base: "afternoonStart" },
+    "afternoon-slump": { base: "afternoonStart", offset: 90 },
+    "offwork-pre": { base: "workEnd", offset: -15 },
+    offwork: { base: "workEnd" },
+    sleep: { fixed: "sleep" }
+  };
+
+  function normalizeClock(value, fallback) {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(String(value == null ? "" : value).trim());
+    if (!match) return fallback;
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (!Number.isFinite(hour) || !Number.isFinite(minute) ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      return fallback;
+    }
+    return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  }
+
+  function normalizeLifeSchedule(input) {
+    const schedule = { ...DEFAULT_LIFE_SCHEDULE };
+    if (input && typeof input === "object") {
+      for (const key of Object.keys(DEFAULT_LIFE_SCHEDULE)) {
+        if (typeof input[key] === "string") {
+          schedule[key] = normalizeClock(input[key], DEFAULT_LIFE_SCHEDULE[key]);
+        }
+      }
+    }
+    return schedule;
+  }
+
+  function clockMinutes(value) {
+    const [hour, minute] = normalizeClock(value, "00:00").split(":").map(Number);
+    return hour * 60 + minute;
+  }
+
+  function applyLifeSchedule(schedule) {
+    for (const event of LIFE_SCHEDULE) {
+      const rule = LIFE_SCHEDULE_TIMES[event.id] || { fixed: "morning" };
+      const baseKey = rule.fixed || rule.base;
+      const base = clockMinutes(schedule[baseKey]);
+      event.minutes = clampValue(base + (rule.offset || 0), 0, 23 * 60 + 59);
+    }
+  }
 
   const LIFE_SCHEDULE = [
     {
@@ -169,7 +242,7 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "9 点 45 了，打工人请做好上线准备，咖啡可以续上了。",
+        "{preWork}了，打工人请做好上线准备，咖啡可以续上了。",
         "还有 15 分钟上班，现在装睡还来得及。",
         "工位在召唤，今天的摸鱼额度即将刷新。"
       ]
@@ -181,7 +254,7 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "10 点整，打工人正式上线！今天也要稳定输出、适度摸鱼。",
+        "{workStart}，打工人正式上线！今天也要稳定输出、适度摸鱼。",
         "上班打卡成功。KPI 先放一边，先给自己加个油。",
         "工位封印已启动，打工人冲呀！"
       ]
@@ -193,7 +266,7 @@
       fx: "rice",
       sound: "boop",
       lines: [
-        "11 点 45，打工人的胃已经开始打卡了。",
+        "{lunchPre}，打工人的胃已经开始打卡了。",
         "饭点预警：现在去热饭，不用排队。",
         "再撑 15 分钟，白米饭就是我们的精神股东。"
       ]
@@ -205,7 +278,7 @@
       fx: "rice",
       sound: "munch",
       lines: [
-        "12 点，下班干饭！工作暂停，米饭启动。",
+        "{lunch}，下班干饭！工作暂停，米饭启动。",
         "午休时间到，打工人请立刻离开工位，去补充能量。",
         "下班！谁也不能阻止打工人干饭。"
       ]
@@ -217,7 +290,7 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "13 点 45，午休余额不足，请打工人准备返场。",
+        "{napEnd}，午休余额不足，请打工人准备返场。",
         "醒醒，下午的班要开始了，灵魂可以晚点再归位。",
         "还有 15 分钟上班，先把嘴角的口水擦一擦。"
       ]
@@ -229,7 +302,7 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "14 点，下午班开始！打工人加油，距离下班又近了一步。",
+        "{afternoonStart}，下午班开始！打工人加油，距离下班又近了一步。",
         "下午场开幕。先喝水，再假装很精神。",
         "打工人已续费成功，继续营业。"
       ]
@@ -241,7 +314,7 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "15 点半，打工人进入省电模式。摸鱼 5 分钟，算设备散热。",
+        "{slump}，打工人进入省电模式。摸鱼 5 分钟，算设备散热。",
         "下午茶时间到。老板问就说在思考业务。",
         "这个点还在工位上的，都是勇士。喝口水吧。"
       ]
@@ -253,9 +326,9 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "18 点 45，下班倒计时 15 分钟。请停止接新需求。",
+        "{offworkPre}，下班倒计时 15 分钟。请停止接新需求。",
         "打工人请注意，摸鱼姿势可以提前调整了。",
-        "再坚持一下，19 点一到，工位就封印不了你了。"
+        "再坚持一下，{workEnd}一到，工位就封印不了你了。"
       ]
     },
     {
@@ -265,7 +338,7 @@
       fx: "heart",
       sound: "happy",
       lines: [
-        "19 点，下班！今天也辛苦啦，打工人。",
+        "{workEnd}，下班！今天也辛苦啦，打工人。",
         "工位关闭，班味退散，白米饭启动。",
         "下班啦！把怨气留在工位，把胃口带回家。"
       ]
@@ -277,17 +350,15 @@
       fx: "spark",
       sound: "boop",
       lines: [
-        "22 点半，打工人该收工了。熬夜可以，但别拿明天的自己抵债。",
+        "{sleep}，打工人该收工了。熬夜可以，但别拿明天的自己抵债。",
         "今天的工作到此为止，明天的烦恼明天再骂。",
         "该睡了。梦里没有 KPI，只有一大碗白米饭。"
       ]
     }
   ];
 
-  for (const event of LIFE_SCHEDULE) {
-    const [hour, minute] = event.time.split(":").map(Number);
-    event.minutes = hour * 60 + minute;
-  }
+  // The effective minutes are recomputed from the user's schedule by
+  // `applyLifeSchedule`; the hard-coded times above remain the defaults.
 
   // ---------------------------------------------------------------------
   // Roaming policy
@@ -387,50 +458,94 @@
     S.firedLife = loadFiredLife(dayKey);
   }
 
+  function labelForMinutes(totalMinutes) {
+    const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMinutes)));
+    const hour = Math.floor(clamped / 60);
+    const minute = clamped % 60;
+    return minute === 0 ? `${hour} 点` : `${hour} 点 ${minute} 分`;
+  }
+
+  function clockLabel(value) {
+    return labelForMinutes(clockMinutes(value));
+  }
+
+  function formatLine(text) {
+    const schedule = S.lifeSchedule;
+    const workStart = clockMinutes(schedule.workStart);
+    const lunch = clockMinutes(schedule.lunch);
+    const afternoonStart = clockMinutes(schedule.afternoonStart);
+    const workEnd = clockMinutes(schedule.workEnd);
+    const sleep = clockMinutes(schedule.sleep);
+    const values = {
+      name: S.petName,
+      workStart: labelForMinutes(workStart),
+      preWork: labelForMinutes(workStart - 15),
+      lunch: labelForMinutes(lunch),
+      lunchPre: labelForMinutes(lunch - 15),
+      afternoonStart: labelForMinutes(afternoonStart),
+      napEnd: labelForMinutes(afternoonStart - 15),
+      slump: labelForMinutes(afternoonStart + 90),
+      workEnd: labelForMinutes(workEnd),
+      offworkPre: labelForMinutes(workEnd - 15),
+      sleep: labelForMinutes(sleep)
+    };
+    let result = String(text);
+    for (const [key, value] of Object.entries(values)) {
+      result = result.split(`{${key}}`).join(value);
+    }
+    return result;
+  }
+
   function contextualWorkerLine() {
     const now = lifeNow();
     const minutes = now.minutes;
+    const schedule = S.lifeSchedule;
+    const workStart = clockMinutes(schedule.workStart);
+    const lunch = clockMinutes(schedule.lunch);
+    const afternoonStart = clockMinutes(schedule.afternoonStart);
+    const workEnd = clockMinutes(schedule.workEnd);
+    const sleep = clockMinutes(schedule.sleep);
 
-    if (minutes < 10 * 60) {
+    if (minutes < workStart) {
       return pick([
-        `距离 10 点上班还有 ${formatRemaining(10 * 60 - minutes)}。打工人，先把早饭吃了。`,
+        `距离 ${clockLabel(schedule.workStart)} 上班还有 ${formatRemaining(workStart - minutes)}。打工人，先把早饭吃了。`,
         "早上的灵魂还没开机，身体已经先到工位了。",
         "现在点我，是想逃避上班吗？我懂，但饭还是要吃。",
         "如果已经在工位了，敬你一杯咖啡；如果还在被窝，敬你一个全勤奖。"
       ]);
     }
 
-    if (minutes < 12 * 60) {
+    if (minutes < lunch) {
       return pick([
-        `距离 12 点下班还有 ${formatRemaining(12 * 60 - minutes)}。我帮你数着呢。`,
+        `距离 ${clockLabel(schedule.lunch)} 午休还有 ${formatRemaining(lunch - minutes)}。我帮你数着呢。`,
         "上午摸鱼额度还剩多少？省着点用。",
         "打工人的上午：假装很忙，实际在等饭点。",
-        "上班加油。撑到 12 点，白米饭就是你的战利品。"
+        `上班加油。撑到 ${clockLabel(schedule.lunch)}，白米饭就是你的战利品。`
       ]);
     }
 
-    if (minutes < 14 * 60) {
+    if (minutes < afternoonStart) {
       return pick([
         "午休中，打工人正在和白米饭深度交流。",
-        `距离 14 点上班还有 ${formatRemaining(14 * 60 - minutes)}。能躺就躺。`,
+        `距离 ${clockLabel(schedule.afternoonStart)} 上班还有 ${formatRemaining(afternoonStart - minutes)}。能躺就躺。`,
         "别在午休时间找我，除非你带了饭。",
         "午休是打工人的合法续命时间，请勿打扰。"
       ]);
     }
 
-    if (minutes < 19 * 60) {
+    if (minutes < workEnd) {
       return pick([
-        `距离 19 点下班还有 ${formatRemaining(19 * 60 - minutes)}。稳住，能赢。`,
+        `距离 ${clockLabel(schedule.workEnd)} 下班还有 ${formatRemaining(workEnd - minutes)}。稳住，能赢。`,
         "下午班，先喝水，再假装很精神。",
         "摸鱼的时候记得把窗口切回来，老板来了。",
         "这个点还在上班的，都是今天的英雄。",
-        "再撑一会儿，19 点之后你就是自由的鲸。"
+        `再撑一会儿，${clockLabel(schedule.workEnd)}之后你就是自由的鲸。`
       ]);
     }
 
-    if (minutes < 22 * 60 + 30) {
+    if (minutes < sleep) {
       return pick([
-        "19 点以后还在点我？打工人，你是不是忘了下班。",
+        `${clockLabel(schedule.workEnd)}以后还在点我？打工人，你是不是忘了下班。`,
         "下班了！现在你的 KPI 是好好吃饭。",
         "今天辛苦了，允许你多加一碗白米饭。",
         "工位已经下班，你的灵魂也是。"
@@ -441,16 +556,17 @@
       "这个点还不睡，明天的你会感谢现在的你吗？不会。",
       "打工人，熬夜可以，但别拿头发和白米饭抵债。",
       "夜深了，KPI 不会跑，但你的困意会。快去睡吧。",
-      "小鲸也要闭眼了。明天 10 点，工位见。"
+      `${S.petName}也要闭眼了。明天 ${clockLabel(schedule.workStart)}，工位见。`
     ]);
   }
 
   function greetingForNow() {
     const minutes = lifeNow().minutes;
-    if (minutes < 10 * 60) return "早安，打工人！";
-    if (minutes < 12 * 60) return "上午好，打工人！";
-    if (minutes < 14 * 60) return "午休时间到。";
-    if (minutes < 19 * 60) return "下午好，打工人！";
+    const schedule = S.lifeSchedule;
+    if (minutes < clockMinutes(schedule.workStart)) return "早安，打工人！";
+    if (minutes < clockMinutes(schedule.lunch)) return "上午好，打工人！";
+    if (minutes < clockMinutes(schedule.afternoonStart)) return "午休时间到。";
+    if (minutes < clockMinutes(schedule.workEnd)) return "下午好，打工人！";
     return "下班啦，打工人！";
   }
 
@@ -465,6 +581,9 @@
     lifeReminders: true,
     freeRoam: true,
     scale: 1,
+    moveSpeed: 1,
+    petName: DEFAULT_PET_NAME,
+    lifeSchedule: { ...DEFAULT_LIFE_SCHEDULE },
     hidden: false,
     busy: false,
     dragging: false,
@@ -515,7 +634,11 @@
   }
 
   function sendHitboxSoon() {
-    requestAnimationFrame(sendHitbox);
+    if (S.hitboxFrame) return;
+    S.hitboxFrame = requestAnimationFrame(() => {
+      S.hitboxFrame = null;
+      sendHitbox();
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -714,6 +837,10 @@
   // Movement driver (target based; the native shell integrates the window)
   // ---------------------------------------------------------------------
 
+  function scaledSpeed(base) {
+    return Math.max(1, base * S.moveSpeed);
+  }
+
   function moveTo(target, speed) {
     if (!target || !S.metrics) return;
     trace(`moveTo:${Math.round(target.x)},${Math.round(target.y)}`);
@@ -732,10 +859,10 @@
     const mode = target.mode || (targetAir ? "float" : "walk");
     let pace = speed;
     if (!pace) {
-      if (mode === "run") pace = ROAM.runSpeed;
-      else if (targetAir) pace = ROAM.airSpeed;
-      else if (currentAir) pace = ROAM.descentSpeed;
-      else pace = ROAM.groundSpeed;
+      if (mode === "run") pace = scaledSpeed(ROAM.runSpeed);
+      else if (targetAir) pace = scaledSpeed(ROAM.airSpeed);
+      else if (currentAir) pace = scaledSpeed(ROAM.descentSpeed);
+      else pace = scaledSpeed(ROAM.groundSpeed);
     }
     // Gliding down from the air keeps the floating pose even though the
     // destination is on the ground.
@@ -837,7 +964,7 @@
     clearBehaviorTimers();
     if (Math.random() < 0.5) say(pickLine("moveAside"), { duration: 2400 });
     const mode = S.freeRoam && target.y < S.metrics.groundY - 10 ? "float" : "walk";
-    moveTo({ x: target.x, y: target.y, mode: mode }, ROAM.returnSpeed);
+    moveTo({ x: target.x, y: target.y, mode: mode }, scaledSpeed(ROAM.returnSpeed));
     S.returning = true;
     return true;
   }
@@ -930,12 +1057,48 @@
     if (!S.freeRoam && S.air && S.metrics && !S.busy && !S.dragging) {
       const x = S.pos ? S.pos.x : (S.metrics.bounds.minX + S.metrics.bounds.maxX) / 2;
       const target = clampTarget(x, S.metrics.groundY);
-      moveTo({ x: target.x, y: target.y, mode: "float" }, ROAM.descentSpeed);
+      moveTo({ x: target.x, y: target.y, mode: "float" }, scaledSpeed(ROAM.descentSpeed));
       return;
     }
     if (!S.busy && !S.dragging) {
       stopRoam();
       scheduleBehavior(rand(600, 1600));
+    }
+  }
+
+  function setName(name) {
+    const next = String(name == null ? "" : name).trim().slice(0, 20) || DEFAULT_PET_NAME;
+    S.petName = next;
+    if (bubbleName) bubbleName.textContent = next;
+    document.title = `${next} · 桌面宠物`;
+  }
+
+  function setAvatar(source) {
+    const value = typeof source === "string" ? source.trim() : "";
+    if (petImage) petImage.src = value || DEFAULT_PET_IMAGE;
+    if (avatarImage) avatarImage.src = value || DEFAULT_AVATAR_IMAGE;
+    requestAnimationFrame(() => {
+      measurePetRect();
+      updatePetLift();
+    });
+  }
+
+  function setMoveSpeed(multiplier) {
+    const value = Number(multiplier);
+    if (!Number.isFinite(value)) return;
+    S.moveSpeed = clampValue(value, 0.5, 2);
+  }
+
+  function setLifeSchedule(value, resetFired) {
+    S.lifeSchedule = normalizeLifeSchedule(value);
+    applyLifeSchedule(S.lifeSchedule);
+    if (resetFired) {
+      ensureLifeDay(lifeNow().dayKey);
+      S.firedLife.clear();
+      persistFiredLife();
+    }
+    if (S.lifeReminders) {
+      setTimeout(() => checkLifeSchedule(), 300);
     }
   }
 
@@ -951,7 +1114,7 @@
   function scheduleBehavior(delay) {
     clearTimeout(S.behaviorTimer);
     S.behaviorTimer = null;
-    if (!S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
+    if (S.hidden || !S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
     const wait = delay == null ? rand(3200, 7200) : delay;
     S.behaviorTimer = setTimeout(() => {
       S.behaviorTimer = null;
@@ -961,7 +1124,7 @@
   }
 
   function decideActivity() {
-    if (!S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
+    if (S.hidden || !S.wandering || S.busy || S.dragging || S.previewing || S.target || S.returning) return;
 
     const roll = Math.random();
     if (roll < 0.32) {
@@ -1044,7 +1207,7 @@
     const line = pick(candidates);
     S.recentLines.push(line);
     if (S.recentLines.length > 9) S.recentLines.shift();
-    return line;
+    return formatLine(line);
   }
 
   function pickLine(category) {
@@ -1102,7 +1265,7 @@
   }
 
   setInterval(() => {
-    if (S.busy || S.dragging || S.previewing || !S.wandering) return;
+    if (S.hidden || S.busy || S.dragging || S.previewing || !S.wandering) return;
     if (S.mode === "walk") {
       spawnFx("dust", 1, footOrigin());
     } else if (S.mode === "run") {
@@ -1225,7 +1388,7 @@
     }
 
     const mood = gained === 2
-      ? pick(["今天心情超好", "吃饱喝足，心情大好", "今天的小鲸特别好说话"])
+      ? pick(["今天心情超好", "吃饱喝足，心情大好", `今天的${S.petName}特别好说话`])
       : gained === 1
         ? pick(["今天心情不错", "这碗饭很合胃口", "心情刚刚好"])
         : pick(["今天有点困，不太想说话", "心情一般般", "本鲸现在只想安静地消化"]);
@@ -1279,7 +1442,7 @@
       const x = S.pos ? S.pos.x : (S.metrics.bounds.minX + S.metrics.bounds.maxX) / 2;
       const target = clampTarget(x, S.metrics.groundY);
       const height = S.pos ? Math.max(0, S.metrics.groundY - S.pos.y) : 200;
-      const pace = Math.max(ROAM.descentSpeed, height / 1.2);
+      const pace = scaledSpeed(Math.max(ROAM.descentSpeed, height / 1.2));
       moveTo({ x: target.x, y: target.y, mode: "float" }, pace);
       clearTimeout(S.feedFallback);
       S.feedFallback = setTimeout(() => {
@@ -1492,7 +1655,16 @@
 
   function setHidden(hidden) {
     S.hidden = !!hidden;
-    if (S.hidden) stopRoam();
+    if (!S.hidden) return;
+    clearBehaviorTimers();
+    clearTalkTimer();
+    clearTimeout(S.clickTimer);
+    S.clickTimer = null;
+    stopRoam();
+    cancelFeed();
+    hideBubble();
+    S.busy = false;
+    setMode(S.air ? "float" : "idle");
   }
 
   function welcome() {
@@ -1505,7 +1677,7 @@
     stopRoam();
     S.busy = true;
     setMode("talk");
-    say(`${greetingForNow()}我是小鲸。单击我会说话，双击请我吃白米饭～`, { duration: 4600 });
+    say(`${greetingForNow()}我是${S.petName}。单击我会说话，双击请我吃白米饭～`, { duration: 4600 });
     playSound("happy");
     spawnFx("spark", 5, headOrigin());
     S.talkTimer = setTimeout(() => {
@@ -1583,14 +1755,14 @@
     if (mode === "talk") {
       S.busy = true;
       setMode("talk");
-      say("你好呀！我是小鲸，今天也要好好吃饭哦。", { duration: 8000, instant: true });
+      say(`你好呀！我是${S.petName}，今天也要好好吃饭哦。`, { duration: 8000, instant: true });
       return;
     }
 
     if (mode === "life") {
       S.busy = true;
       setMode("talk");
-      say("19 点，下班！今天也辛苦啦，打工人。", { duration: 8000, instant: true });
+      say(`${clockLabel(S.lifeSchedule.workEnd)}，下班！今天也辛苦啦，打工人。`, { duration: 8000, instant: true });
       return;
     }
 
@@ -1646,6 +1818,9 @@
     hint.classList.add("hide");
   }
 
+  applyLifeSchedule(S.lifeSchedule);
+  setName(S.petName);
+
   setTimeout(hideHint, 12000);
   setTimeout(checkLifeSchedule, 7000);
   setInterval(checkLifeSchedule, 30000);
@@ -1683,6 +1858,10 @@
     setWandering,
     setSound,
     setLifeReminders,
+    setLifeSchedule,
+    setName,
+    setAvatar,
+    setMoveSpeed,
     setHidden,
     setFreeRoam,
     setMetrics,

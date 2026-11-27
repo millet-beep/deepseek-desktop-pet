@@ -55,6 +55,7 @@ xcuserdata/
 # 本地 API Key 配置（真实文件应放在 Application Support，不要提交）
 /config.json
 /config.local.json
+deepseek-key.bin
 
 # 图标生成的中间文件
 /assets/AppIcon.iconset/

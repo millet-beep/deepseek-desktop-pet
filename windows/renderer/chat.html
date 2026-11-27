@@ -30,7 +30,7 @@
 
   <div id="typing" class="typing hidden">
     <span class="spinner"></span>
-    <span>小鲸正在海里思考……</span>
+    <span id="typingLabel">小鲸正在海里思考……</span>
   </div>
 
   <footer class="footer">
@@ -54,7 +54,7 @@
     <label class="field-label" for="apiKey">API Key</label>
     <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
     <div class="modal-path">
-      也可以直接编辑本机配置：<br>
+      API Key 经系统加密保存；接口和模型配置文件：<br>
       <code id="configPath"></code>
     </div>
     <div id="configError" class="modal-error hidden"></div>

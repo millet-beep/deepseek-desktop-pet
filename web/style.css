@@ -237,9 +237,10 @@ body {
 .pet-image {
   display: block;
   width: var(--pet-width);
-  height: auto;
+  height: var(--pet-height);
   max-width: var(--pet-size);
   max-height: var(--pet-size);
+  object-fit: contain;
   filter: drop-shadow(0 4px 6px rgba(31, 67, 128, 0.22));
   -webkit-user-drag: none;
   image-rendering: auto;
@@ -468,7 +469,6 @@ body {
   width: calc(2.9cm * var(--pet-scale));
   height: calc(2.66cm * var(--pet-scale));
   transform: translate(-50%, calc(-50% - var(--pet-lift)));
-  border-radius: 46% 46% 16% 16%;
   cursor: grab;
   pointer-events: auto;
   -webkit-tap-highlight-color: transparent;

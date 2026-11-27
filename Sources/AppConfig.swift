@@ -2,9 +2,9 @@ import Foundation
 
 /// Local-only configuration for the optional DeepSeek chat.
 ///
-/// The key intentionally does not live in the repository. It is read from
-/// `~/Library/Application Support/ClaudePet/config.json` (or from the
-/// `DEEPSEEK_API_KEY` environment variable for development).
+/// The API key is entered by the user in the app and stored in the local
+/// `config.json` file with mode 0600. The app never reads the macOS Keychain,
+/// so opening settings or the chat window cannot trigger a Keychain prompt.
 struct DeepSeekConfig: Codable {
     var apiKey: String
     var baseURL: String
@@ -68,6 +68,26 @@ struct DeepSeekConfig: Codable {
 enum DeepSeekConfigStore {
     static let displayPath = "~/Library/Application Support/ClaudePet/config.json"
 
+    /// Session-only consent. The app starts without access so opening settings
+    /// or the chat window can ask before reading a locally stored key.
+    private static var accessGranted = false
+
+    static var localConfigFileExists: Bool {
+        FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
+    static var isAccessGranted: Bool {
+        accessGranted
+    }
+
+    static func grantAccess() {
+        accessGranted = true
+    }
+
+    static func revokeAccess() {
+        accessGranted = false
+    }
+
     static var directoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library", isDirectory: true)
@@ -92,17 +112,16 @@ enum DeepSeekConfigStore {
     }
 
     static func load() -> DeepSeekConfig {
-        guard let data = try? Data(contentsOf: fileURL) else {
-            return environmentOverrides(config: .defaults)
-        }
-        guard let decoded = try? JSONDecoder().decode(DeepSeekConfig.self, from: data) else {
-            return environmentOverrides(config: .defaults)
-        }
-        return environmentOverrides(config: decoded)
+        guard accessGranted else { return .defaults }
+        let config = (try? Data(contentsOf: fileURL))
+            .flatMap { try? JSONDecoder().decode(DeepSeekConfig.self, from: $0) }
+            ?? .defaults
+        return environmentOverrides(config: config)
     }
 
     static func hasAPIKey() -> Bool {
-        load().hasAPIKey
+        guard accessGranted else { return false }
+        return load().hasAPIKey
     }
 
     /// Creates the directory and a template file if one does not exist yet.
@@ -122,6 +141,8 @@ enum DeepSeekConfigStore {
 
     static func saveAPIKey(_ key: String) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A manually entered key is an explicit grant to use the config file.
+        accessGranted = true
         try ensureDirectory()
 
         var config = load()
@@ -142,7 +163,8 @@ enum DeepSeekConfigStore {
     }
 
     /// Base/model environment variables are merged in for development builds,
-    /// but never written back into the local config file.
+    /// but never written back into the local config file. The API key itself
+    /// is resolved by `DeepSeekConfig.resolvedAPIKey`.
     private static func environmentOverrides(config: DeepSeekConfig) -> DeepSeekConfig {
         var result = config
         if let base = ProcessInfo.processInfo.environment["DEEPSEEK_BASE_URL"],

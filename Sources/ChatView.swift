@@ -18,6 +18,8 @@ final class ChatViewModel: ObservableObject {
     @Published var draft: String = ""
     @Published var remaining: Int
     @Published var hasAPIKey: Bool
+    @Published var petName: String
+    @Published var avatarImage: NSImage?
     @Published var isSending = false
     @Published var errorText: String?
 
@@ -30,11 +32,15 @@ final class ChatViewModel: ObservableObject {
 
     init(remaining: Int,
          hasAPIKey: Bool,
+         petName: String,
+         avatarImage: NSImage?,
          onConsumeQuota: @escaping () -> Bool,
          onRequestFeed: @escaping () -> Void,
          onConfigureKey: @escaping () -> Void) {
         self.remaining = remaining
         self.hasAPIKey = hasAPIKey
+        self.petName = petName
+        self.avatarImage = avatarImage
         self.consumeQuota = onConsumeQuota
         self.requestFeed = onRequestFeed
         self.configureKey = onConfigureKey
@@ -57,6 +63,11 @@ final class ChatViewModel: ObservableObject {
         if hasAPIKey {
             self.errorText = nil
         }
+    }
+
+    func updatePersonalization(name: String, avatar: NSImage?) {
+        self.petName = name
+        self.avatarImage = avatar
     }
 
     func requestFood() {
@@ -90,7 +101,7 @@ final class ChatViewModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
-                let answer = try await DeepSeekClient.complete(history: self.history)
+                let answer = try await DeepSeekClient.complete(history: self.history, name: self.petName)
                 if self.consumeQuota() {
                     self.history.append(ChatTurn(role: .assistant, content: answer))
                     self.messages.append(ChatBubbleMessage(role: .assistant, text: answer))
@@ -151,7 +162,7 @@ struct ChatView: View {
         HStack(spacing: 11) {
             avatar(size: 42)
             VStack(alignment: .leading, spacing: 3) {
-                Text("小鲸")
+                Text(model.petName)
                     .font(.system(size: 17, weight: .semibold, design: .rounded))
                     .foregroundStyle(ink)
                 Text("DeepSeek V4.1 Flash · 打工人陪聊")
@@ -260,7 +271,7 @@ struct ChatView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("小鲸正在海里思考……")
+                            Text("\(model.petName)正在海里思考……")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(muted)
                         }
@@ -322,7 +333,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             Divider().opacity(0.4)
             HStack(spacing: 8) {
-                TextField("问问小鲸……", text: $model.draft)
+                TextField("问问\(model.petName)……", text: $model.draft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(ink)
@@ -376,7 +387,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func avatar(size: CGFloat) -> some View {
-        if let image = ChatAssets.avatar {
+        if let image = model.avatarImage ?? ChatAssets.avatar {
             Image(nsImage: image)
                 .resizable()
                 .scaledToFill()
@@ -414,12 +425,16 @@ final class ChatWindowController: NSWindowController {
 
     init(remaining: Int,
          hasAPIKey: Bool,
+         petName: String,
+         avatarImage: NSImage?,
          onConsumeQuota: @escaping () -> Bool,
          onRequestFeed: @escaping () -> Void,
          onConfigureKey: @escaping () -> Void) {
         let model = ChatViewModel(
             remaining: remaining,
             hasAPIKey: hasAPIKey,
+            petName: petName,
+            avatarImage: avatarImage,
             onConsumeQuota: onConsumeQuota,
             onRequestFeed: onRequestFeed,
             onConfigureKey: onConfigureKey
@@ -428,7 +443,7 @@ final class ChatWindowController: NSWindowController {
 
         let hostingController = NSHostingController(rootView: ChatView(model: model))
         let window = NSWindow(contentViewController: hostingController)
-        window.title = "小鲸 · DeepSeek AI 对话"
+        window.title = "\(petName) · DeepSeek AI 对话"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isReleasedWhenClosed = false
         window.titlebarAppearsTransparent = true
@@ -446,11 +461,17 @@ final class ChatWindowController: NSWindowController {
 
     func present() {
         NSApp.activate(ignoringOtherApps: true)
+        window?.title = "\(model.petName) · DeepSeek AI 对话"
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
     }
 
     func update(remaining: Int, hasAPIKey: Bool) {
         model.update(remaining: remaining, hasAPIKey: hasAPIKey)
+    }
+
+    func updatePersonalization(name: String, avatarImage: NSImage?) {
+        model.updatePersonalization(name: name, avatar: avatarImage)
+        window?.title = "\(name) · DeepSeek AI 对话"
     }
 }

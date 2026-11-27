@@ -16,5 +16,8 @@ contextBridge.exposeInMainWorld('chatAPI', {
   },
   onOpenConfig: (callback) => {
     ipcRenderer.on('open-config', () => callback());
+  },
+  onPersonalization: (callback) => {
+    ipcRenderer.on('personalization-changed', (_event, data) => callback(data));
   }
 });
