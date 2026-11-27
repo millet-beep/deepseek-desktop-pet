@@ -27,15 +27,26 @@ final class PetPanel: NSPanel {
     private(set) var dragMouseDown: NSPoint?
     private(set) var dragPointer: NSPoint?
     var traceDragGeometry = false
-    var dragDesiredOrigin: NSPoint?
+    var traceRoamGeometry = false
+    var roamExpectedOrigin: NSPoint?
+    /// Last position chosen by the app. AppKit may later replay a stale
+    /// window-server position while the canvas straddles two displays.
+    var desiredOrigin: NSPoint?
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         var constrained = super.constrainFrameRect(frameRect, to: screen)
         // A delayed screen-layout adjustment can carry an old frame back from
         // the window server while the transparent canvas straddles displays.
-        // During a drag, the pointer-derived origin is the authoritative one.
-        if let desired = dragDesiredOrigin {
+        // The app's latest position is authoritative during both dragging
+        // and autonomous movement.
+        if let desired = desiredOrigin {
             constrained.origin = desired
+        }
+        if traceRoamGeometry {
+            if let expected = roamExpectedOrigin,
+               abs(frameRect.origin.x - expected.x) > 2 || abs(frameRect.origin.y - expected.y) > 2 {
+                NSLog("ClaudePet roamTrace UNREQUESTED_CONSTRAIN input=\(frameRect.origin) expected=\(expected) screen=\(String(describing: screen?.localizedName)) stack=\(Thread.callStackSymbols.prefix(24))")
+            }
         }
         if traceDragGeometry {
             NSLog("ClaudePet dragTrace CONSTRAIN input=\(frameRect) output=\(constrained) screen=\(String(describing: screen?.localizedName)) current=\(frame)")
@@ -87,9 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// slowly than the pointer; tracking the visual position keeps them in sync.
     private var dragStartPetTop: CGFloat = 0
     private let traceDrag = ProcessInfo.processInfo.environment["PET_TRACE_DRAG"] == "1"
+    private let traceRoam = ProcessInfo.processInfo.environment["PET_TRACE_ROAM"] == "1"
+    private let roamProbeEdge = ProcessInfo.processInfo.environment["PET_PROBE_ROAM_EDGE"]
     private var dragTraceScreen: NSScreen?
     private var dragTraceRequest: NSPoint?
     private var dragTraceSequence = 0
+    private var roamTraceRequest: NSPoint?
     /// Display the pet currently belongs to. Positions are global now, so
     /// this no longer picks a coordinate basis; it selects which screen's
     /// work area supplies the movement bounds, keep-out and bubble layout.
@@ -168,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         debugCrossDrag = ProcessInfo.processInfo.environment["PET_DEBUG_CROSSDRAG"] == "1"
         debugRightLimit = ProcessInfo.processInfo.environment["PET_DEBUG_RIGHTLIMIT"] == "1"
         buildPanel()
+        panel.traceRoamGeometry = traceRoam
         buildStatusItem()
         loadSounds()
         registerScreenNotifications()
@@ -211,6 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         if debugRightLimit {
             runRightLimitProbe()
+        }
+        if roamProbeEdge == "left" || roamProbeEdge == "right" {
+            runRoamEdgeProbe()
         }
     }
 
@@ -258,6 +276,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView.menu = NSMenu()
 
         panel.contentView = webView
+        if traceRoam {
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                NSLog("ClaudePet roamTrace SCREEN_CHANGED actual=\(self.panel.frame.origin) requested=\(String(describing: self.roamTraceRequest)) screen=\(String(describing: self.panel.screen?.localizedName)) stack=\(Thread.callStackSymbols.prefix(24))")
+            }
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didMoveNotification, object: panel, queue: .main
+            ) { [weak self] _ in
+                guard let self = self, let requested = self.roamTraceRequest else { return }
+                let actual = self.panel.frame.origin
+                if abs(actual.x - requested.x) > 2 || abs(actual.y - requested.y) > 2 {
+                    NSLog("ClaudePet roamTrace UNREQUESTED_MOVE actual=\(actual) requested=\(requested) target=\(String(describing: self.moveTarget)) active=\(String(describing: self.activeScreen?.localizedName)) screen=\(String(describing: self.panel.screen?.localizedName)) stack=\(Thread.callStackSymbols.prefix(24))")
+                }
+            }
+        }
         if traceDrag {
             NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeScreenNotification, object: panel, queue: .main
@@ -921,7 +956,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// the pet shimmer when its target sat on the screen edge.
     private func setPanelOrigin(_ origin: NSPoint, source: StaticString = #function) {
         let rounded = NSPoint(x: round(origin.x), y: round(origin.y))
-        if dragging { panel.dragDesiredOrigin = rounded }
+        panel.desiredOrigin = rounded
+        if traceRoam {
+            roamTraceRequest = rounded
+            panel.roamExpectedOrigin = rounded
+        }
         if panel.frame.origin != rounded {
             if traceDrag && dragging {
                 dragTraceSequence += 1
@@ -983,6 +1022,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             smokeMotionSeen = true
             smokeMaxTravel = max(smokeMaxTravel, abs(panel.frame.origin.x - smokeStartX))
             smokeMaxTravelY = max(smokeMaxTravelY, abs(panel.frame.origin.y - smokeStartY))
+        }
+    }
+
+    private func runRoamEdgeProbe() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self = self, let edge = self.roamProbeEdge else { return }
+            let screens = NSScreen.screens
+            guard let screen = screens.first(where: { candidate in
+                screens.contains(where: { neighbor in
+                    edge == "right"
+                        ? abs(candidate.frame.maxX - neighbor.frame.minX) < 2 && neighbor !== candidate
+                        : abs(candidate.frame.minX - neighbor.frame.maxX) < 2 && neighbor !== candidate
+                })
+            }) else {
+                NSLog("ClaudePet roamTrace PROBE no adjacent screen for edge=\(edge)")
+                return
+            }
+            self.activeScreen = screen
+            let bounds = self.globalBounds(in: screen.visibleFrame)
+            let targetX = edge == "left" ? bounds.minX : bounds.maxX
+            let startX = edge == "left" ? min(targetX + 180, bounds.maxX)
+                                        : max(targetX - 180, bounds.minX)
+            self.evaluate("window.PetAPI && window.PetAPI.setWandering(false)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self = self else { return }
+                self.moveTarget = nil
+                self.setPanelOrigin(self.globalOrigin(CGPoint(x: startX, y: bounds.maxY)))
+                self.reportPosition(force: true)
+                self.moveTarget = CGPoint(x: targetX, y: bounds.maxY)
+                self.moveSpeed = 56
+                self.lastMoveTime = CACurrentMediaTime()
+                NSLog("ClaudePet roamTrace PROBE edge=\(edge) start=\(startX) target=\(targetX) active=\(screen.localizedName) screens=\(NSScreen.screens.map { $0.localizedName })")
+            }
         }
     }
 
@@ -1177,10 +1249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             ensureVisible()
             dragging = true
-            panel.dragDesiredOrigin = dragStartOrigin
             panel.traceDragGeometry = traceDrag
             moveTarget = nil
             dragStartOrigin = panel.frame.origin
+            panel.desiredOrigin = dragStartOrigin
             dragTraceRequest = dragStartOrigin
             dragTraceSequence = 0
             dragScreenTop = motionScreen.map { globalRect(of: $0.visibleFrame).minY } ?? 0
@@ -1235,7 +1307,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "dragEnd":
             guard dragging else { break }
             dragging = false
-            panel.dragDesiredOrigin = nil
             panel.traceDragGeometry = false
             var point = globalPoint(panel.frame.origin)
             let petTop = dragScreenTop + petVisualTop(point.y - dragScreenTop)
