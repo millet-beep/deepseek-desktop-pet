@@ -597,8 +597,6 @@
     returning: false,
     arriveWatchdog: null,
     safeReturnTimer: null,
-    feedFallback: null,
-    pendingFeed: false,
     roamStats: { ground: 0, air: 0, rejected: 0, returns: 0 },
     lifeDayKey: "",
     firedLife: new Set(),
@@ -883,11 +881,6 @@
 
   function stopRoam() {
     trace('stop');
-    if (S.pendingFeed) {
-      S.pendingFeed = false;
-      clearTimeout(S.feedFallback);
-      S.feedFallback = null;
-    }
     S.target = null;
     S.returning = false;
     clearTimeout(S.arriveWatchdog);
@@ -907,13 +900,6 @@
     S.returning = false;
     if (wasReturning) S.roamStats.returns += 1;
 
-    if (S.pendingFeed) {
-      S.pendingFeed = false;
-      clearTimeout(S.feedFallback);
-      S.feedFallback = null;
-      beginFeed();
-      return;
-    }
     if (S.busy || S.dragging || S.previewing) return;
     setMode(S.air ? "float" : "idle");
     scheduleBehavior(rand(2400, 5200));
@@ -951,9 +937,9 @@
     trace('ensureSafe');
     if (!S.metrics || !S.pos) return false;
     if (S.busy || S.dragging || S.previewing) return false;
-    // Never hijack an intentional movement (feeding descent, autonomous
-    // target, or another safe-return already in flight).
-    if (S.target || S.pendingFeed || S.returning) return false;
+    // Never hijack an intentional movement (autonomous target or another
+    // safe-return already in flight).
+    if (S.target || S.returning) return false;
     if (!isUnsafeAt(S.pos)) return false;
 
     const target = S.freeRoam
@@ -1284,7 +1270,6 @@
 
   function talkFor(text, duration = 1700) {
     trace('talkFor');
-    if (S.pendingFeed) return;
     clearTalkTimer();
     clearBehaviorTimers();
     stopRoam();
@@ -1294,7 +1279,7 @@
     playSound("boop");
     spawnFx("heart", 2, headOrigin());
     S.talkTimer = setTimeout(() => {
-      if (S.dragging || S.mode === "eat" || S.pendingFeed) return;
+      if (S.dragging || S.mode === "eat") return;
       S.busy = false;
       setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2600, 6000));
@@ -1308,7 +1293,7 @@
     const effect = event.fx || "spark";
     const effectCount = effect === "rice" ? 6 : 4;
 
-    if (S.mode === "eat" || S.pendingFeed) {
+    if (S.mode === "eat") {
       say(text, { duration: 7000, typeSpeed: 19 });
       playSound(event.sound || "boop");
       spawnFx(effect, effectCount, headOrigin());
@@ -1324,7 +1309,7 @@
     playSound(event.sound || "boop");
     spawnFx(effect, effectCount, headOrigin());
     S.talkTimer = setTimeout(() => {
-      if (S.dragging || S.pendingFeed) return;
+      if (S.dragging) return;
       S.busy = false;
       setMode(S.air ? "float" : "idle");
       scheduleBehavior(rand(2800, 5200));
@@ -1353,7 +1338,7 @@
   }
 
   function handleTap() {
-    if (S.dragging || S.pendingFeed) return;
+    if (S.dragging) return;
     S.lastInteraction = Date.now();
     hideHint();
 
@@ -1426,7 +1411,6 @@
     trace('feed');
     if (S.dragging) return;
     if (S.mode === "eat" && S.busy) return;
-    if (S.pendingFeed) return;
 
     S.lastInteraction = Date.now();
     hideHint();
@@ -1436,32 +1420,12 @@
     stopRoam();
     S.busy = true;
 
-    // Floating? Come down to the ground first, then eat there.
-    if (S.air && S.metrics) {
-      S.pendingFeed = true;
-      const x = S.pos ? S.pos.x : (S.metrics.bounds.minX + S.metrics.bounds.maxX) / 2;
-      const target = clampTarget(x, S.metrics.groundY);
-      const height = S.pos ? Math.max(0, S.metrics.groundY - S.pos.y) : 200;
-      const pace = scaledSpeed(Math.max(ROAM.descentSpeed, height / 1.2));
-      moveTo({ x: target.x, y: target.y, mode: "float" }, pace);
-      clearTimeout(S.feedFallback);
-      S.feedFallback = setTimeout(() => {
-        if (!S.pendingFeed) return;
-        S.pendingFeed = false;
-        S.feedFallback = null;
-        beginFeed();
-      }, (height / pace) * 1000 + 1600);
-      return;
-    }
-
+    // Eat right where the pet is, without descending to the bottom of the screen.
     beginFeed();
   }
 
   function beginFeed() {
     trace('beginFeed');
-    S.pendingFeed = false;
-    clearTimeout(S.feedFallback);
-    S.feedFallback = null;
     S.busy = true;
 
     petWrap.classList.remove(
@@ -1548,9 +1512,6 @@
       clearBehaviorTimers();
       clearTalkTimer();
       cancelFeed();
-      S.pendingFeed = false;
-      clearTimeout(S.feedFallback);
-      S.feedFallback = null;
       clearTimeout(S.arriveWatchdog);
       S.arriveWatchdog = null;
       S.target = null;
@@ -1788,7 +1749,6 @@
       mode: S.mode,
       scale: S.scale,
       busy: S.busy,
-      pendingFeed: S.pendingFeed,
       air: S.air,
       trace: S.trace,
       freeRoam: S.freeRoam,
